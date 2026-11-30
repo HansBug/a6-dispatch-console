@@ -54,7 +54,7 @@ if not is_public_model_id(ACTIVE_MODEL):
 GROUP_ID = _id("A6_GROUP_ID")
 CHANNEL_ID = _id("A6_CHANNEL_ID")
 API_ORIGIN = origin(os.environ.get("A6_API_ORIGIN", "https://api.a6api.vip"))
-MARKET_ORIGIN = origin(os.environ.get("A6_MARKET_ORIGIN", os.environ.get("A6_API_ORIGIN", "https://a6api.vip")))
+MARKET_ORIGIN = origin(os.environ.get("A6_MARKET_ORIGIN", API_ORIGIN))
 
 _inference_url = os.environ.get("A6_INFERENCE_BASE_URL", API_ORIGIN + "/v1").rstrip("/")
 if not _inference_url.endswith("/v1"):

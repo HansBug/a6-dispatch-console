@@ -29,8 +29,8 @@ def test_reserved_aliases_and_non_identifiers_are_invalid(name):
         native_pool.model_name(name)
 
 
-def test_public_market_is_available_in_an_unconfigured_installation():
-    assert settings()[1:] == ['https://api.a6api.vip', 'https://a6api.vip']
+def test_public_market_uses_the_official_api_host_by_default():
+    assert settings()[1:] == ['https://api.a6api.vip'] * 2
 
 
 def test_isolated_installation_keeps_its_own_configured_origins():
