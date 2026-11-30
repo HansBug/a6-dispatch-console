@@ -173,6 +173,9 @@ class API:
         request = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
             with self.opener.open(request, timeout=30) as response:
+                status = getattr(response, "status", None)
+                if status is None and hasattr(response, "getcode"):
+                    status = response.getcode()
                 raw = response.read()
         except urllib.error.HTTPError as exc:
             try:
@@ -193,7 +196,7 @@ class API:
         try:
             result = obj(json.loads(raw), "A6 returned an invalid envelope")
         except (ValueError, UnicodeError):
-            raise APIError(f"{method} {path} returned a non-JSON response") from None
+            raise APIError(f"{method} {path} returned a non-JSON response", status) from None
         if result.get("success") is not True:
             code = str(result.get("code", ""))
             safe_code = (
@@ -201,7 +204,7 @@ class API:
                 if re.fullmatch(r"[a-z][a-z0-9_]{0,75}", code)
                 else "see A6 dashboard"
             )
-            raise APIError(f"{method} {path} rejected ({safe_code})")
+            raise APIError(f"{method} {path} rejected ({safe_code})", status)
         return result.get("data")
 
 

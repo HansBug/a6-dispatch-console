@@ -2,6 +2,7 @@ import { z } from 'zod'
 import { modelKey, publicRecord, type PublicAnalysis } from './portfolioSchema'
 import { exposureSchema } from './exposure'
 import { listingKey } from './marketSignals'
+import { listingIdentity } from './schema'
 
 const text = z.string().nullish()
 const id = z.number().int().positive()
@@ -9,8 +10,7 @@ const fieldMap = z.record(z.string(), z.unknown())
 const share = z.number().finite().min(0).max(1)
 const count = z.number().int().nonnegative().nullish()
 const load = z.number().finite().nonnegative().nullish()
-const identity = z.object({ supplier_id: id, channel_id: id, listing_id: id })
-const binding = identity
+export const planBinding = listingIdentity
   .extend({
     model: z.string().optional(),
     role: z.string(),
@@ -23,8 +23,9 @@ const plan = z
     model: modelKey,
     protocol: z.string(),
     feasible: z.boolean().nullable(),
-    accounts: z.array(binding),
+    accounts: z.array(planBinding),
     revision: text,
+    market_target_revision: text,
     continuity_state: text,
     continuity_reasons: z.array(z.string()).nullish(),
     normal_merchant_cap: share.nullish(),
@@ -72,14 +73,10 @@ export const allocationSchema = z
       }
       const strategy = record?.plan
       if (!strategy) continue
-      const keys = strategy.accounts.map(listingKey)
       if (
         strategy.model !== value.model ||
         strategy.protocol !== value.protocol ||
-        strategy.accounts.some((row) => row.model && row.model !== value.model) ||
-        new Set(keys).size !== keys.length ||
-        (strategy.feasible === true &&
-          Math.abs(strategy.accounts.reduce((sum, row) => sum + row.share, 0) - 1) > 0.00001)
+        !validPlanBindings(strategy.accounts, value.model, strategy.feasible)
       ) {
         ctx.addIssue({ code: 'custom', message: '方案与型号、协议或商户份额不一致' })
       }
@@ -87,6 +84,15 @@ export const allocationSchema = z
   })
 export type ModelAllocation = z.infer<typeof allocationSchema>
 export type PlanRun = z.infer<typeof run>
+export type PlanBinding = z.infer<typeof planBinding>
+
+export function validPlanBindings(rows: PlanBinding[], model: string, feasible: boolean | null) {
+  return (
+    rows.every((row) => row.model === undefined || row.model === model) &&
+    new Set(rows.map(listingKey)).size === rows.length &&
+    (feasible !== true || Math.abs(rows.reduce((sum, row) => sum + row.share, 0) - 1) <= 0.00001)
+  )
+}
 
 export function currentPlan(allocation?: ModelAllocation) {
   return allocation?.status === 'ready' && allocation.latest?.plan?.feasible ? allocation.latest : null
@@ -98,19 +104,23 @@ export function marketEvidence(allocation?: ModelAllocation): PublicAnalysis | n
   if (!allocation || !evidence?.market) return null
   return { ...evidence, model: allocation.model, protocol: allocation.protocol }
 }
-export function merchantEstimates(run: PlanRun) {
+export function listingEvidence(run: PlanRun) {
   const evidence = run.evidence
   const readings = new Map<string, Record<string, unknown>>()
   for (const row of [
     ...(evidence?.market?.listings ?? []),
     ...z.array(fieldMap).catch([]).parse(evidence?.analysis?.accounts),
   ]) {
-    const keys = identity.safeParse(row)
+    const keys = listingIdentity.safeParse(row)
     if (keys.success) {
       const key = listingKey(keys.data)
       readings.set(key, { ...readings.get(key), ...row })
     }
   }
+  return readings
+}
+export function merchantEstimates(run: PlanRun) {
+  const readings = listingEvidence(run)
   return [...(run.plan?.accounts ?? [])]
     .sort((a, b) => b.share - a.share || a.supplier_id - b.supplier_id)
     .map((row) => ({ ...readings.get(listingKey(row)), ...row }) as typeof row)

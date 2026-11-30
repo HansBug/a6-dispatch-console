@@ -454,6 +454,49 @@ class ModelSampling(unittest.TestCase):
         (row,) = self.rows("enriched.jsonl")
         self.assertEqual(row["billing_join"]["cost_usd"], "0.00025")
 
+    def test_recovery_scope_retains_verified_accounts_without_claiming_effective_routing(self):
+        from dispatch.broker.scope import read_scopes
+        from dispatch.portfolio.incumbents import operating_bindings
+
+        report = dict(
+            self.scope,
+            effective=None,
+            gate_enabled=True,
+            preparation_plan_id="95",
+            preparation={"version": 1, "bindings": [dict(self.member, state="verified")]},
+        )
+        self.scope = report
+        self.write_scope()
+        pool = read_scopes(self.state)[self.model]
+        self.assertIsNone(pool.effective)
+        self.assertEqual(pool.revision, report["applied_revision"])
+        self.assertEqual(pool.accounts[31]["token_id"], 71)
+        prepared = operating_bindings(self.state, self.model, self.scope["protocol"], desired=True)
+        self.assertEqual(prepared.available, {(41, 61, 51)})
+        self.assertEqual(prepared.verified, prepared.available)
+
+        for invalid in (
+            {"effective": "unknown"},
+            {"gate_enabled": 1},
+            {"gate_enabled": None},
+            {"preparation": {"version": True}},
+            {"preparation": {}},
+            {"preparation": None},
+            {"preparation_plan_id": 95},
+            {"preparation_plan_id": "0"},
+            {"preparation_plan_id": "３"},
+            {"preparation_plan_id": ""},
+            {"applied_revision": "BAD-REVISION"},
+            {"applied_revision": None},
+        ):
+            with self.subTest(invalid=invalid):
+                self.scope = dict(report, **invalid)
+                self.write_scope()
+                self.assertNotIn(self.model, read_scopes(self.state))
+        self.scope = {k: v for k, v in report.items() if k != "effective"}
+        self.write_scope()
+        self.assertNotIn(self.model, read_scopes(self.state))
+
     def test_colliding_native_groups_do_not_authorize_either_model(self):
         from dispatch.broker.scope import read_scopes
 

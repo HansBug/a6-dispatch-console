@@ -6,6 +6,7 @@ from pathlib import Path
 
 from dispatch.dispatch_config import is_public_model_id
 from dispatch.portfolio.analysis import plan_detail
+from dispatch.portfolio.incumbents import operating_bindings
 from dispatch.portfolio.policy import planning_policy
 from dispatch.portfolio.registry import key_for
 from dispatch.portfolio.samples import read_samples
@@ -13,7 +14,16 @@ from dispatch.portfolio.source import Collector
 from dispatch.procurement.planning import complete
 
 
-def compute_model_plan(model, protocol, *, state_root=None, previous=None, ttl_seconds=900):
+def compute_model_plan(
+    model,
+    protocol,
+    *,
+    state_root=None,
+    previous=None,
+    ttl_seconds=900,
+    exposure_desired=None,
+    exposure_effective=None,
+):
     def error(reason):
         return {"status": "error", "plan": None, "reason": reason, "evidence": {}}
 
@@ -63,6 +73,10 @@ def compute_model_plan(model, protocol, *, state_root=None, previous=None, ttl_s
     except (OSError, ValueError, KeyError, TypeError):
         return error("telemetry_unavailable")
     try:
-        return plan_detail(spec, snap, policy, catalog, previous, events)
+        incumbents = operating_bindings(root, model, protocol, exposure_desired, exposure_effective)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return error("binding_scope_unavailable")
+    try:
+        return plan_detail(spec, snap, policy, catalog, previous, events, incumbents)
     except (KeyError, TypeError, ValueError, RuntimeError, ArithmeticError):
         return error("solver_unavailable")

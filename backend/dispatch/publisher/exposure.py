@@ -68,6 +68,8 @@ def reconcile_exposure(
     channel_id=None,
     guard=None,
     verify_absence=False,
+    on_applied=None,
+    recovery=None,
 ):
     private = os.environ.get("A6_EXPOSURE_PRIVATE_DIR")
     state = os.environ.get("A6_EXPOSURE_STATE_DIR")
@@ -111,10 +113,11 @@ def reconcile_exposure(
             group_id=group_id,
             channel_id=channel_id,
             legacy_root=legacy_root,
+            on_applied=on_applied,
         )
     except (ValueError, OSError, a6_bind.Blocked):
         return preflight
     try:
-        return worker.run(desired, plan_id, plan)
+        return worker.run(desired, plan_id, plan, recovery=recovery)
     except (ValueError, OSError, a6_bind.Blocked):
         return result(reason="native_readback_unverified", group_id=group_id, channel_id=channel_id)

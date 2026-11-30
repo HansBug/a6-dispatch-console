@@ -5,6 +5,8 @@ import Button from 'primevue/button'
 import { exposureLabel } from '../exposure'
 import { canEdit, errorText } from '../control'
 import { currentPlan, merchantEstimates, type ModelAllocation } from '../planSchema'
+import { listingKey } from '../marketSignals'
+import { planComparison } from '../planComparison'
 import { useExposureChange } from '../workspaceQueries'
 import {
   attr,
@@ -20,6 +22,7 @@ import {
 } from '../presentation'
 import { sellerColor } from '../merchantVisuals'
 import SellerMark from './SellerMark.vue'
+import PlanComparison from './PlanComparison.vue'
 
 const props = defineProps<{ allocation: ModelAllocation }>()
 const current = computed(() => currentPlan(props.allocation))
@@ -35,6 +38,7 @@ const relaxedCap = computed(() => {
   return finite(normal) && finite(limit) && limit > normal + 1e-8
 })
 const estimates = computed(() => (shown.value ? merchantEstimates(shown.value) : []))
+const comparison = computed(() => planComparison(props.allocation))
 const exposure = computed(() => props.allocation.exposure)
 const change = useExposureChange()
 const stateNames = {
@@ -151,6 +155,7 @@ function setDesired(desired: boolean) {
             {{ strategy.continuity_reasons.map((reason) => label(reason)).join(' · ') }}
           </p>
         </aside>
+        <PlanComparison v-if="comparison" :comparison="comparison" />
         <div v-if="estimates.length" class="table-scroll">
           <table aria-label="预计采购分配">
             <thead>
@@ -165,7 +170,7 @@ function setDesired(desired: boolean) {
               </tr>
             </thead>
             <tbody>
-              <tr v-for="row in estimates" :key="row.listing_id">
+              <tr v-for="row in estimates" :key="listingKey(row)">
                 <td>
                   <SellerMark :id="row.supplier_id" /><b>{{ shortSeller(row.supplier_id) }}</b>
                   <span v-if="row.supplier_name"> · {{ row.supplier_name }}</span>

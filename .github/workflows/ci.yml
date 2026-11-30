@@ -187,3 +187,68 @@ jobs:
       - name: Remove disposable services and data
         if: always()
         run: docker compose down --volumes --remove-orphans
+
+  native-publication:
+    name: Native publication / Sub2API / PostgreSQL / Redis
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      GATEWAY_REVISION: '2024b0a66a03abf7a038585db4b3fd057d6d9721'
+      GATEWAY_IMAGE: sub2api:publication-ci
+    steps:
+      - name: Check out the console publisher under test
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check out the companion gateway
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: HansBug/sub2api
+          ref: ${{ env.GATEWAY_REVISION }}
+          path: .contract-gateway
+          persist-credentials: false
+      - name: Build the pinned Go gateway and its embedded admin UI
+        working-directory: .contract-gateway
+        run: |
+          test "$(git rev-parse HEAD)" = "$GATEWAY_REVISION"
+          docker build --tag "$GATEWAY_IMAGE" \
+            --label "org.opencontainers.image.revision=$GATEWAY_REVISION" \
+            --build-arg VERSION=0.2.26 --build-arg "COMMIT=$GATEWAY_REVISION" \
+            --build-arg "DATE=$(git show -s --format=%cI HEAD)" \
+            --build-arg GOPROXY=https://proxy.golang.org,direct --build-arg GOSUMDB=sum.golang.org \
+            --build-arg NODE_IMAGE=node:24-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5 \
+            --build-arg GOLANG_IMAGE=golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 \
+            --build-arg ALPINE_IMAGE=alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab \
+            --build-arg POSTGRES_IMAGE=postgres:18-alpine@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71 .
+      - name: Pull the fixture's PostgreSQL, Redis and Python images
+        run: |
+          docker pull postgres@sha256:c961aa287d8698297cb26cdfadfbe9fd2cbaf77e53cfffe9636e8d8a1e4d842c
+          docker pull redis@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+          docker pull python@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b
+      - name: Publish, reconcile billing and exercise enrollment through the gateway
+        id: publication
+        run: |
+          report="$RUNNER_TEMP/native-publication.json"
+          status=0
+          e2e/native_publication/run.sh "$GITHUB_WORKSPACE/.contract-gateway" "$GATEWAY_IMAGE" > "$report" || status=$?
+          if [[ -s "$report" ]]; then echo 'has_report=true' >> "$GITHUB_OUTPUT"; fi
+          exit "$status"
+      - name: Check that incumbents stayed live through an issuance refusal
+        run: |
+          jq -e '
+            .mode == "publisher" and .failures == {}
+            and .internal_docker_network == true and .external_supplier_calls == 0
+            and (.scenarios.incumbent_publication_during_issuance_cooldown |
+              .effective == true and .issuer_http == 429
+              and .pending_reason == "issuance_unconfirmed" and .issuance_attempts == 1
+              and .deliveries_before_issuer_replied > 0 and .deliveries_after_refusal_and_replay > 0
+              and .new_inference_keys == 0 and .new_native_accounts == 0)
+          ' "$RUNNER_TEMP/native-publication.json"
+      - name: Upload the reconciled publication report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && steps.publication.outputs.has_report == 'true' }}
+        with:
+          name: native-publication
+          path: ${{ runner.temp }}/native-publication.json
+          if-no-files-found: error
+          retention-days: 14

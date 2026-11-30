@@ -4,6 +4,7 @@ const n = z.number().finite().nullish()
 const s = z.string().nullish()
 const b = z.boolean().nullish()
 const id = z.number().int().positive()
+export const listingIdentity = z.object({ supplier_id: id, channel_id: id, listing_id: id })
 const weights = z.record(z.string(), z.number().finite().min(0).max(100.000001))
 const failovers = z.record(z.string(), weights)
 const history = z.object({ ts: s, revision: s, feasible: b, state: s, continuity_state:s, weights: weights.nullish(), failovers: failovers.nullish() })
@@ -67,9 +68,9 @@ const windowEndpoint = z.union([z.string(), z.number()]).nullish()
 const windowRange = z.object({ start: windowEndpoint, end: windowEndpoint })
 const windowSample = z.object({ k: n, n, rate: n, wilson: n, complete: b })
 const quote = z.object({ input: n, output: n, cache_read: n, cache_write: n, per_request: n })
-const listing = z.object({
+const listing = listingIdentity.extend({
   pricing_currency: s, pricing_unit: s, charge_type: s, success_rate_24h:n,success_rate_7d:n,quote_cost_per_attempt_usd:n,modeled_capacity_per_hour:n,market_mean:n, cache_constraint_index:n,last_success_at:s,
-  supplier_id: id, channel_id: id, listing_id: id, supplier_name: s, channel_name: s, account_id: n,
+  supplier_name: s, channel_name: s, account_id: n,
   merchant_url: s, listing_url: s, available: b, badge: s, bond_usd: n, p50_ttft_ms: n, throughput_tps: n,
   cache_state: s, cache_index: n, prices: quote.nullish(), windows: z.array(windowSample).nullish(),
   exclusions: z.array(z.string()).nullish(),

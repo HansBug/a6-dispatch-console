@@ -74,6 +74,9 @@ def project(document):
             entry = {k: row[k] for k in public if k in row}
             exposure = row.get("exposure") or {}
             rc.need(isinstance(exposure, dict), "invalid native binding")
+            flags = {k: exposure[k] for k in ("desired", "effective") if k in exposure}
+            if flags:
+                entry["exposure"] = flags
             if entry.get("group_id") is None and entry.get("channel_id") is None:
                 entry.update(group_id=exposure.get("group_id"), channel_id=exposure.get("channel_id"))
             doc[key].append(entry)
@@ -84,8 +87,10 @@ def schedule_fields(document):
     # Exposure readback may assign group/channel between two catalog edits.
     scheduling = dict(document)
     for key in ("models", "archived_models"):
-        scheduling[key] = [{k: v for k,v in row.items() if k not in ("group_id","channel_id")}
-                           for row in document[key]]
+        scheduling[key] = [
+            {k: v for k, v in row.items() if k not in ("group_id", "channel_id", "exposure")}
+            for row in document[key]
+        ]
     return scheduling
 
 
@@ -148,6 +153,10 @@ def rows(document, *, published, archived=False):
         group_id, channel_id = row.get("group_id"), row.get("channel_id")
         exposure = row.get("exposure") or {}
         rc.need(isinstance(exposure, dict), "invalid native binding")
+        rc.need(
+            all(exposure.get(k) is None or type(exposure[k]) is bool for k in ("desired", "effective")),
+            "invalid native exposure status",
+        )
         if group_id is None and channel_id is None:
             group_id, channel_id = exposure.get("group_id"), exposure.get("channel_id")
         rc.need((group_id is None and channel_id is None) or
@@ -199,6 +208,8 @@ def rows(document, *, published, archived=False):
                 "enabled": enabled,
                 "group_id": group_id,
                 "channel_id": channel_id,
+                "exposure_desired": exposure.get("desired"),
+                "exposure_effective": exposure.get("effective"),
                 "official_url": url,
                 "interval_seconds": interval,
                 "ttl_seconds": ttl,

@@ -16,18 +16,6 @@ from app.tests.pg import database
 pytestmark = pytest.mark.skipif(not os.environ.get("A6_CATALOG_TEST_DSN"), reason="requires disposable PostgreSQL")
 
 
-@pytest.fixture
-def workspace_db():
-    with database() as db:
-        db.upgrade()
-        yield db
-
-
-@pytest.fixture
-def sessions(workspace_db):
-    return workspace_db.sessions
-
-
 def register(db, name="new-model", protocol="messages"):
     from app.models import CatalogModel
     from app.procurement_api.service import catalog_changed

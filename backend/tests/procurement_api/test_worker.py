@@ -3,7 +3,7 @@ import time
 
 import pytest
 
-from .test_queue import register, sessions, success, pytestmark, workspace_db
+from .test_queue import pytestmark as pytestmark, register, success
 
 
 def sleepy():

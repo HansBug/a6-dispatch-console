@@ -3,7 +3,7 @@ from types import SimpleNamespace
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
-from .test_queue import register, sessions, pytestmark, workspace_db
+from .test_queue import pytestmark as pytestmark, register
 
 
 def test_allocation_is_private_and_publication_uses_role_csrf_and_durable_audit(sessions, monkeypatch):

@@ -49,7 +49,24 @@ def roster(rows, policy):
     return [*domains.values(), *additional][: policy["max_accounts"]]
 
 
-def allocate(snap, policy, events, previous, expires_at):
+def buyer_terms(row):
+    tier = row["badge"] if row["badge"] in optimize.TIERS else "certified"
+    quote_only = any(
+        reason.startswith("market_")
+        for reason in row.get("quality_exceptions", [])
+        if reason != "market_ttft_above_preference"
+    )
+    return {
+        "minimum_badge": tier,
+        "buyer_requirements": {
+            "minimum_badge": tier,
+            "authenticity_guaranteed": tier != "none",
+            "allow_quote_only": quote_only,
+        },
+    }
+
+
+def allocate(snap, policy, events, previous, expires_at, *, grid=None):
     workload = optimize.request_workload(snap, policy, events)
     workload.update(forecast(snap, policy, events))
     p = dict(
@@ -81,7 +98,9 @@ def allocate(snap, policy, events, previous, expires_at):
         bindings[lid] = binding
     identities = list(bindings.values())
     continuity = dict(p, continuity_first=True)
-    scores, grid = optimize.summarize(snap, continuity, events, identities, audit=True, workload=workload)
+    scores, grid = optimize.summarize(
+        snap, continuity, events, identities, grid=grid, audit=True, workload=workload
+    )
     candidates = roster(scores, p)
     normal_domains = {r["domain"] for r in scores if not r["exclusions"] and not r["quality_exceptions"]}
     minimum_domains = math.ceil(1 / p["merchant_cap"] - 1e-12) + 1
@@ -107,7 +126,7 @@ def allocate(snap, policy, events, previous, expires_at):
         if not candidates and snap["items"]:
             continuity["allow_public_quote_prior"] = True
             scores, grid = optimize.summarize(
-                snap, continuity, events, identities, audit=True, workload=workload
+                snap, continuity, events, identities, grid=grid, audit=True, workload=workload
             )
             candidates = roster(scores, p)
         members = [bindings[r["listing_id"]] for r in candidates]
@@ -140,18 +159,7 @@ def allocate(snap, policy, events, previous, expires_at):
             plan["publication_basis"] = plan["continuity_state"] + "_within_selected_capacity"
 
     for row in plan["accounts"]:
-        tier = row["badge"] if row["badge"] in optimize.TIERS else "certified"
-        quote_only = any(
-            reason.startswith("market_")
-            for reason in row.get("quality_exceptions", [])
-            if reason != "market_ttft_above_preference"
-        )
-        row["minimum_badge"] = tier
-        row["buyer_requirements"] = {
-            "minimum_badge": tier,
-            "authenticity_guaranteed": tier != "none",
-            "allow_quote_only": quote_only,
-        }
+        row.update(buyer_terms(row))
     if plan["feasible"]:
         demand = plan["usable_forecast_per_hour"]
         primaries = [str(r["supplier_id"]) for r in plan["accounts"] if r["share"] > 0]
@@ -184,6 +192,9 @@ def allocate(snap, policy, events, previous, expires_at):
         expires_at=expires_at,
         eligible=sum(not r["exclusions"] for r in scores),
         eligible_suppliers=len({r["supplier_id"] for r in scores if not r["exclusions"]}),
+        eligible_domains=len(
+            {r["domain"] for r in scores if not r["exclusions"] and r.get("domain") is not None}
+        ),
     )
     trace["exclusion_counts"] = dict(raw_counts)
     risk = (
@@ -191,8 +202,12 @@ def allocate(snap, policy, events, previous, expires_at):
         if p["forecast_attempts_per_hour"]
         else {"status": "zero_requested_demand"}
     )
-    plan.pop("revision", None)
-    plan["revision"] = hashlib.sha256(
-        json.dumps(plan, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
-    ).hexdigest()[:20]
+    plan["revision"] = revision(plan)
     return plan, scores, grid, trace, risk
+
+
+def revision(plan):
+    data = {k: v for k, v in plan.items() if k != "revision"}
+    return hashlib.sha256(
+        json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    ).hexdigest()[:20]

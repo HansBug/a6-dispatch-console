@@ -93,6 +93,19 @@ def plan_for(api, model, protocol, weights=(0.75, 0.25)):
 
 
 class ExposureTests(unittest.TestCase):
+    def test_buyer_rejection_inside_successful_http_retains_the_sanitized_status_and_stage(self):
+        import io
+        from dispatch.exposure import preparation
+
+        client = a6_bind.API("1", "test")
+        response = io.BytesIO(b'{"success":false,"code":"token_batch_unconfirmed","message":"private text"}')
+        response.status = 200
+        with patch.object(client.opener, "open", return_value=response), self.assertRaises(a6_bind.APIError) as caught:
+            client.call("POST", "/api/token/batch-create", body={"tokens": []})
+        self.assertEqual(caught.exception.http_status, 200)
+        self.assertEqual(preparation.phase(caught.exception), "token_issue")
+        self.assertNotIn("private text", str(caught.exception))
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -204,6 +217,229 @@ class ExposureTests(unittest.TestCase):
         result = worker.run(True, "different", self.plan)
         self.assertEqual(result["reason"], "price_changed")
         self.assertNotEqual(result["applied_plan_id"], "different")
+
+    def test_incumbent_commit_precedes_isolated_candidate_orders_and_retries_the_same_transaction(self):
+        from dispatch import a6_provision
+
+        worker = self.make("responses")
+        opened = worker.run(True, "original", self.plan)
+        initial = {r["supplier_id"]: r["account_id"] for r in opened["accounts"]}
+        targets = plan_for(self.api, self.model, "responses", (0.35, 0.35, 0.2, 0.1))["accounts"][2:]
+        plan = {**plan_for(self.api, self.model, "responses", (0.4, 0.6)), "enrollment_targets": targets}
+        checkpoints, attempts = [], []
+
+        def acknowledge(report):
+            scope = json.loads((worker.state / (worker.slug + ".json")).read_text())
+            self.assertEqual(scope["applied_plan_id"], "executable")
+            self.assertEqual(report["applied_revision"], scope["applied_revision"])
+            self.assertEqual(
+                set(
+                    self.native.channels[0]["features_config"]["a6_dispatch"]["models"][self.model][
+                        "account_ids"
+                    ]
+                ),
+                set(initial.values()),
+            )
+            checkpoints.append(report["applied_plan_id"])
+
+        worker.on_applied = acknowledge
+        real = self.api.call
+
+        def reject_one(method, path, query=None, body=None, extra_headers=None):
+            if path == a6_provision.BATCH and body["tokens"][0]["name"].endswith("-s3"):
+                self.assertEqual(checkpoints, ["executable"] * (len(attempts) + 1))
+                attempts.append(extra_headers["Idempotency-Key"])
+                raise a6_bind.APIError("POST /api/token/batch-create HTTP 429 (issuance_refused)", 429)
+            return real(method, path, query, body, extra_headers)
+
+        with (
+            patch.object(self.api, "call", reject_one),
+            patch("dispatch.exposure.preparation.RETRY_SECONDS", 0),
+        ):
+            for _ in range(2):
+                report = worker.run(True, "executable", plan)
+                self.assertEqual(
+                    (report["status"], report["effective"], report["reason"]),
+                    ("open", True, "enrollment_pending"),
+                )
+                self.assertEqual(report["applied_plan_id"], "executable")
+                self.assertEqual(
+                    [(r["supplier_id"], r["state"]) for r in report["enrollment"]],
+                    [(3, "pending"), (4, "ready")],
+                )
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(len(set(attempts)), 1)
+        scope = json.loads((worker.state / (worker.slug + ".json")).read_text())
+        self.assertEqual(
+            [(r["supplier_id"], r["share"], r["account_id"]) for r in scope["accounts"][:2]],
+            [(1, 0.4, initial[1]), (2, 0.6, initial[2])],
+        )
+        self.assertEqual(
+            (
+                scope["accounts"][-1]["supplier_id"],
+                scope["accounts"][-1]["state"],
+                scope["accounts"][-1]["applied_revision"],
+            ),
+            (4, "excluded", None),
+        )
+        self.assertTrue(scope["accounts"][-1]["pin_verified_at"])
+        self.assertEqual(
+            [b["supplier_id"] for b in scope["preparation"]["bindings"] if b["state"] == "verified"],
+            [1, 2, 4],
+        )
+        private = json.loads(worker.path.read_text())
+        self.assertEqual(private["binding_checks"]["3:30:300"]["provider"]["http_status"], 429)
+        self.assertEqual(private["binding_checks"]["3:30:300"]["provider"]["phase"], "token_issue")
+        self.assertEqual(private["binding_checks"]["3:30:300"]["provider"]["code"], "issuance_refused")
+        self.assertNotIn("issuance_refused", json.dumps(scope))
+        repaired = worker.run(True, "executable", plan)
+        self.assertIsNone(repaired["reason"])
+        self.assertEqual([r["state"] for r in repaired["enrollment"]], ["ready", "ready"])
+        self.assertEqual(len(self.api.receipts), 4)
+
+    def test_bounded_preparation_yields_the_next_publication_even_if_a_provider_stalls(self):
+        from dispatch import a6_provision
+        from dispatch.exposure import preparation
+
+        worker = self.make("responses")
+        worker.run(True, "old", self.plan)
+        plan = {
+            **self.plan,
+            "enrollment_targets": plan_for(self.api, self.model, "responses", (0.3, 0.3, 0.4))["accounts"][
+                2:
+            ],
+        }
+        real = self.api.call
+        calls = []
+
+        def stalled(method, path, query=None, body=None, extra_headers=None):
+            if path == a6_provision.BATCH:
+                calls.append(extra_headers["Idempotency-Key"])
+                time.sleep(3)
+            return real(method, path, query, body, extra_headers)
+
+        with patch.object(self.api, "call", stalled), patch.object(preparation, "SECONDS_PER_RUN", 0.08):
+            started = time.monotonic()
+            report = worker.run(True, "renewal", plan)
+            self.assertLess(time.monotonic() - started, 2.0)
+            self.assertEqual(report["applied_plan_id"], "renewal")
+            self.assertEqual(report["enrollment"][0]["reason"], "preparation_timeout")
+            newer = worker.run(True, "next", plan)
+            self.assertEqual(newer["applied_plan_id"], "next")
+        self.assertEqual(len(calls), 1)
+
+    def test_readoption_retains_unconfirmed_alternative_and_keeps_using_the_incumbent(self):
+        from dispatch.exposure import buyer
+
+        worker, _ = self.legacy()
+        worker.private.mkdir(mode=0o700)
+        worker.read()
+        candidate = {"supplier_id": 1, "channel_id": 989, "listing_id": 987}
+        reserved = {**buyer.new_record(self.model, candidate), "attempted_at": int(time.time()) - 10}
+        worker.record["bindings"][buyer.identity(candidate)] = reserved
+        worker.save()
+        before = copy.deepcopy(self.api.tokens)
+        report = worker.run(True, "reacquired", self.plan)
+        self.assertEqual(report["applied_plan_id"], "reacquired", report)
+        self.assertEqual(worker.record["bindings"]["1:989:987"], reserved)
+        self.assertEqual(self.api.tokens, before)
+
+    def test_healthy_supplier_keeps_its_exact_native_credential_during_market_replacement(self):
+        worker = self.make("chat")
+        old = worker.run(True, "incumbent", self.plan)
+        before = copy.deepcopy(self.api.tokens)
+        changed = {**self.plan["accounts"][0], "channel_id": 989, "listing_id": 987}
+        report = worker.run(True, "renewed", {**self.plan, "enrollment_targets": [changed]})
+        self.assertEqual((report["status"], report["applied_plan_id"]), ("open", "renewed"))
+        self.assertEqual(report["enrollment"][0]["reason"], "incumbent_binding")
+        self.assertEqual(
+            [r["account_id"] for r in report["accounts"]], [r["account_id"] for r in old["accounts"]]
+        )
+        bad_plan = {**self.plan, "accounts": [changed, self.plan["accounts"][1]]}
+        refused = worker.run(True, "replacement", bad_plan)
+        self.assertEqual(refused["reason"], "incumbent_binding")
+        self.assertEqual(refused["applied_plan_id"], "renewed")
+        self.assertEqual(self.api.tokens, before)
+        self.assertNotIn("1:989:987", worker.record["bindings"])
+
+    def test_partial_first_registration_exports_only_the_confirmed_native_binding(self):
+        from dispatch import a6_provision
+
+        worker = self.make("messages")
+        real = self.api.call
+
+        def refuse_second(method, path, query=None, body=None, extra_headers=None):
+            if path == a6_provision.BATCH and body["tokens"][0]["name"].endswith("-s2"):
+                raise a6_bind.APIError("POST /api/token/batch-create rejected (temporarily_unavailable)")
+            return real(method, path, query, body, extra_headers)
+
+        with patch.object(self.api, "call", refuse_second):
+            report = worker.run(True, "first", self.plan)
+        self.assertIs(report["effective"], False)
+        self.assertIsNone(report["applied_plan_id"])
+        scope = json.loads((worker.state / (worker.slug + ".json")).read_text())
+        self.assertIs(scope["effective"], False)
+        self.assertIs(scope["preparation"]["bootstrap_pending"], True)
+        self.assertEqual(
+            [(r["supplier_id"], r["state"]) for r in scope["preparation"]["bindings"]], [(1, "verified")]
+        )
+        self.assertEqual(scope["accounts"][0]["share"], 0)
+        self.assertIsNone(scope["accounts"][0]["applied_revision"])
+
+    def test_zero_executable_recovery_verifies_existing_or_new_bindings_without_replacing_native_allocation(
+        self,
+    ):
+        worker = self.make("responses")
+        old = worker.run(True, "incumbent", self.plan)
+        head = copy.deepcopy(self.native.channels[0])
+        before = copy.deepcopy(self.api.pins)
+        old_tokens = [r["token_id"] for r in old["accounts"]]
+        for tid in old_tokens:
+            del self.api.pins[tid]
+        invalidated = worker.run(True, "unready", self.plan)
+        self.assertEqual(invalidated["reason"], "binding_unverified")
+        self.assertTrue(invalidated["replan_required"])
+        alternative = plan_for(self.api, self.model, "responses", (0.3, 0.3, 0.4))["accounts"][2]
+        recovery = {
+            "attempt_id": 95,
+            "model": self.model,
+            "protocol": "responses",
+            "asof": self.plan["asof"],
+            "expires_at": self.plan["expires_at"],
+            "enrollment_targets": [alternative],
+            "binding_rechecks": self.plan["accounts"][:1],
+        }
+        checkpoints = []
+        worker.on_applied = lambda report: checkpoints.append(
+            (report["applied_plan_id"], report["preparation_plan_id"])
+        )
+        report = worker.run(True, None, None, recovery=recovery)
+        self.assertEqual(checkpoints, [("incumbent", "95")])
+        self.assertEqual(report["preparation_plan_id"], "95")
+        self.assertNotEqual(report["status"], "open")
+        self.assertEqual(report["applied_plan_id"], "incumbent")
+        self.assertIsNot(report["effective"], True)
+        self.assertEqual(self.native.channels[0], head)
+        self.assertTrue(all(tid not in self.api.pins for tid in old_tokens))
+        results = {r["supplier_id"]: r["state"] for r in report["enrollment"]}
+        self.assertEqual(results, {1: "pending", 3: "ready"})
+        self.assertEqual(len(self.api.tokens), 4)  # includes the unrelated pre-existing token
+        self.api.pins[old_tokens[0]] = before[old_tokens[0]]
+        worker.record["preparation_orders"]["1:10:100"]["retry_at"] = 0
+        worker.save()
+        restored = worker.run(True, None, None, recovery=recovery)
+        self.assertEqual(
+            {r["supplier_id"]: r["state"] for r in restored["enrollment"]}, {1: "ready", 3: "ready"}
+        )
+        self.assertEqual(self.native.channels[0], head)
+        self.assertEqual(len(self.api.tokens), 4)
+        invalid = {
+            **recovery,
+            "expires_at": int(time.time()) - 1,
+            "enrollment_targets": [self.plan["accounts"][1]],
+        }
+        stopped = worker.run(True, None, None, recovery=invalid)
+        self.assertEqual(stopped["reason"], "stale_plan")
 
     def test_interrupted_staging_preserves_committed_slots_and_retry_finishes(self):
         worker = self.make("responses")

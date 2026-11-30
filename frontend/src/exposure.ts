@@ -1,7 +1,13 @@
 import { z } from 'zod'
+import { listingIdentity } from './schema'
 
 const id = z.number().int().positive().nullish()
 const text = z.string().nullish()
+const enrollmentReceipt = listingIdentity.extend({
+  state: z.enum(['ready', 'pending']),
+  reason: text,
+  checked_at: z.iso.datetime({ offset: true }),
+})
 export const exposureSchema = z.object({
   desired: z.boolean(),
   effective: z.boolean().nullable(),
@@ -14,6 +20,9 @@ export const exposureSchema = z.object({
   channel_id: id,
   applied_revision: text,
   native_status: text,
+  gate_enabled: z.boolean().nullish(),
+  enrollment_plan_id: id,
+  enrollment: z.array(enrollmentReceipt).catch([]).optional(),
 })
 export type Exposure = z.infer<typeof exposureSchema>
 export function exposureLabel(state: Exposure) {

@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 from buyer_http import BuyerFixture
 from catalog import CHAT, LEGACY, MESSAGES, RESPONSES
+from cooldown import exercise_cooldown
 from gateway import Scope, check, price_card, records
 from legacy import migrate
 from probe import Probe, request_body
@@ -165,6 +166,21 @@ def exercise(probe, fixture):
     legacy.revision = legacy_close["applied_revision"]
     check(probe.models(LEGACY) == [], "adopted group model listing closes")
     probe.post(LEGACY, status=503)
+    baseline = collections.Counter(row["status"] for row in probe.requests)
+    baseline_posts = len(records())
+    check(
+        baseline == {200: 37, 503: 4} and baseline_posts == 37,
+        "original 41-request publication baseline",
+    )
+    probe.results["publication_baseline"] = {
+        "downstream_requests": len(probe.requests),
+        "successful_requests": baseline[200],
+        "closed_requests": baseline[503],
+        "supplier_posts": baseline_posts,
+    }
+    probe.results["incumbent_publication_during_issuance_cooldown"] = exercise_cooldown(
+        probe, fixture
+    )
     return probe.report()
 
 

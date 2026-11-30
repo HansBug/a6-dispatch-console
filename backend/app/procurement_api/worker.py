@@ -12,7 +12,7 @@ from sqlalchemy.orm import sessionmaker
 
 from app.db import build_engine
 from .models import Exposure, PlanAttempt, ProcurementState
-from .service import (PublicationJob, claim_plan, claim_publication, complete_plan,
+from .service import (PublicationJob, checkpoint_publication, claim_plan, claim_publication, complete_plan,
                       complete_publication, current_publication)
 
 LOG = logging.getLogger("a6.procurement")
@@ -59,7 +59,8 @@ def bounded(operation, args, timeout):
 
 def _calculate(job):
     from dispatch.model_planning import compute_model_plan
-    return compute_model_plan(job.model, job.protocol, previous=job.previous, ttl_seconds=job.ttl_seconds)
+    return compute_model_plan(job.model, job.protocol, previous=job.previous, ttl_seconds=job.ttl_seconds,
+                              exposure_desired=job.exposure_desired, exposure_effective=job.exposure_effective)
 
 
 def _reconcile(job):
@@ -69,7 +70,8 @@ def _reconcile(job):
     # The publisher additionally journals any upstream issuance that outlives a response.
     engine = build_engine()
     try:
-        with sessionmaker(engine).begin() as db:
+        sessions = sessionmaker(engine)
+        with sessions.begin() as db:
             acquired = db.scalar(select(func.pg_try_advisory_xact_lock(610369003, func.hashtext(job.model))))
             if not acquired:
                 return {"status": "pending", "effective": None, "reason": "publisher_busy"}
@@ -77,13 +79,19 @@ def _reconcile(job):
             def guard():
                 return current_publication(db, job)
 
+            def on_applied(report):
+                with sessions.begin() as receipt_db:
+                    if not checkpoint_publication(receipt_db, job, report):
+                        raise RuntimeError("superseded")
+
             if not guard():
                 return {"status": "pending", "effective": None, "reason": "superseded"}
             return reconcile_exposure(job.model, job.protocol, job.desired,
                                       str(job.plan_id) if job.plan_id is not None else None,
                                       job.plan, primary=job.primary, group_id=job.group_id,
                                       channel_id=job.channel_id, guard=guard,
-                                      verify_absence=not job.desired and job.verify_absence)
+                                      verify_absence=not job.desired and job.verify_absence,
+                                      on_applied=on_applied, recovery=job.recovery)
     finally:
         engine.dispose()
 
@@ -146,7 +154,7 @@ def main():
         if args.check:
             with sessions.begin() as db:
                 db.execute(select(ProcurementState.model).limit(1))
-                db.execute(select(Exposure.opening_attempted).limit(1))
+                db.execute(select(Exposure.opening_attempted, Exposure.enrollment_plan_id).limit(1))
                 db.execute(select(PlanAttempt.id).limit(1))
             return
         options = {"plan_timeout": _seconds("A6_PLAN_TIMEOUT_SECONDS", 120, 3600),

@@ -86,3 +86,64 @@ export function allocation(model: string, protocol = 'responses') {
     exposure: { ...off },
   }
 }
+
+export function boundAllocation(model: string, protocol = 'responses') {
+  const snapshot = allocation(model, protocol)
+  const { plan, evidence } = snapshot.latest
+  const [incumbent, retained] = plan.accounts
+  const alternate = { ...incumbent, channel_id: 9, listing_id: 90, share: 0.25 }
+  const candidate = { ...incumbent, supplier_id: 63, channel_id: 6, listing_id: 31, share: 0.45 }
+  const standby = { ...candidate, supplier_id: 84, listing_id: 32, share: 0, role: 'standby' }
+  const targets = [candidate, standby]
+  const latest = {
+    ...snapshot.latest,
+    plan: { ...plan, enrollment_targets: targets, market_target_revision: 'fixture-market-target' },
+    evidence: {
+      ...evidence,
+      market: {
+        ...evidence.market,
+        listings: [
+          ...evidence.market.listings,
+          { ...alternate, supplier_name: '南方商户' },
+          { ...candidate, supplier_name: '备选商户' },
+          { ...standby, supplier_name: '备用商户' },
+        ],
+      },
+      analysis: {
+        ...evidence.analysis,
+        revision: plan.revision,
+        market_target_revision: 'fixture-market-target',
+        market_target: {
+          feasible: true,
+          revision: 'fixture-market-target',
+          accounts: [alternate, { ...retained, share: 0.3 }, candidate, standby],
+          blocked_alternatives: [
+            { ...alternate, reason: 'existing_merchant_binding', bound_channel_id: 2, bound_listing_id: 11 },
+          ],
+        },
+        executable: {
+          scope: 'bound_pool',
+          binding_source: 'exposure_registry',
+          feasible: true,
+          revision: plan.revision,
+          accounts: plan.accounts,
+        },
+        enrollment_targets: targets,
+      },
+    },
+  }
+  return {
+    ...snapshot,
+    latest,
+    last_success: latest,
+    exposure: {
+      ...off,
+      status: 'on',
+      native_status: 'open',
+      desired: true,
+      effective: true,
+      applied_plan_id: latest.id,
+      reason: 'enrollment_pending',
+    },
+  }
+}

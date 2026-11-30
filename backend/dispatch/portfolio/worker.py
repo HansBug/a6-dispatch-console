@@ -17,6 +17,7 @@ BOOK = Path(__file__).with_name("models.json")
 
 from dispatch.portfolio.analysis import BASE, analyze, dtstamp, listing, summary
 from dispatch.portfolio.samples import read_samples
+from dispatch.portfolio.incumbents import operating_bindings
 from dispatch.portfolio.policy import planning_policy
 from dispatch.portfolio.registry import default_book, project, read_document, schedule_fields
 from dispatch.portfolio.registry import rows as registered_rows
@@ -50,6 +51,10 @@ def state_json(path, doc):
     if len(data) > MAX_CURRENT:
         raise ValueError("normalized public document exceeds size bound")
     replace_bytes(path, [data])
+
+
+def planning_version(spec):
+    return spec["row_revision"], spec.get("exposure_desired"), spec.get("exposure_effective")
 
 
 def append(path, row, cap):
@@ -216,7 +221,8 @@ class Portfolio:
                     all(
                         v == old.get(k)
                         for k, v in new.items()
-                        if k not in ("registry_revision", "group_id", "channel_id")
+                        if k not in ("registry_revision", "group_id", "channel_id",
+                                     "exposure_desired", "exposure_effective")
                     ),
                     "model revision reused with different content",
                 )
@@ -376,7 +382,7 @@ class Portfolio:
                 if (
                     not active
                     or not active["enabled"]
-                    or active["row_revision"] != spec["row_revision"]
+                    or planning_version(active) != planning_version(spec)
                 ):
                     return {"model": spec["model"], "market_status": "schedule_changed"}
                 old = self.current_document(current, spec)
@@ -404,7 +410,11 @@ class Portfolio:
                 policy = self.policy(spec)
                 events = read_samples(self.root.parent, spec["model"], spec["protocol"], snapshot["asof_end"],
                                      policy["local_window_hours"])
-                doc = evaluate(spec, snapshot, policy, catalog, previous, events)
+                incumbents = operating_bindings(
+                    self.root.parent, spec["model"], spec["protocol"],
+                    spec.get("exposure_desired"), spec.get("exposure_effective"),
+                )
+                doc = evaluate(spec, snapshot, policy, catalog, previous, events, incumbents)
                 rc.need(len(encoded(doc)) < MAX_CURRENT, "portfolio document too large")
             except Exception as exc:  # noqa: BLE001 -- an upstream/model fault must leave all other loops running.
                 doc = dict(old)
@@ -437,7 +447,7 @@ class Portfolio:
                 if (
                     not active
                     or not active["enabled"]
-                    or active["row_revision"] != spec["row_revision"]
+                    or planning_version(active) != planning_version(spec)
                 ):
                     return {"model": spec["model"], "market_status": "schedule_changed"}
                 doc.update(self.schedule(active))
@@ -533,7 +543,7 @@ class Portfolio:
                     completed[name] = (started[name][1], result["market_status"])
                     del running[name]
                 if once and all(
-                    completed.get(name, (None,))[0] == spec["row_revision"]
+                    completed.get(name, (None,))[0] == planning_version(spec)
                     for name, spec in active.items()
                 ):
                     return int(
@@ -546,7 +556,7 @@ class Portfolio:
                 for name, spec in active.items():
                     if name in running:
                         continue
-                    version = spec["row_revision"]
+                    version = planning_version(spec)
                     start, old_version = started.get(name, (0, None))
                     if once and completed.get(name, (None,))[0] == version:
                         continue
@@ -559,7 +569,7 @@ class Portfolio:
                         due.append((when, name))
                 for _, name in sorted(due)[: max(0, limit - len(running))]:
                     spec = active[name]
-                    started[name] = (now, spec["row_revision"])
+                    started[name] = (now, planning_version(spec))
                     running[name] = pool.submit(self.cycle, spec, evaluate)
                 stop.wait(0.5 if once else 1)
         return 0

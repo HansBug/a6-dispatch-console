@@ -2,6 +2,8 @@
 
 import contextlib
 import hashlib
+import os
+import time
 from pathlib import Path
 
 from dispatch import a6_bind as bind
@@ -11,19 +13,22 @@ from dispatch import reconcile as rc
 from dispatch.procurement import store
 from . import buyer as purchasing
 from . import native
+from . import preparation
 from .native import Pending, require
 
 
 class Guarded:
-    def __init__(self, api, guard):
-        self.api, self.guard = api, guard
+    def __init__(self, api, guard, budget):
+        self.api, self.guard, self.budget = api, guard, budget
 
     def call(self, method, path, *args, **kwargs):
+        self.budget()
         if method != "GET" and (method, path) != ("POST", provision.REVEAL):
             self.guard()
         return self.api.call(method, path, *args, **kwargs)
 
     def pages(self, path, **query):
+        self.budget()
         return self.api.pages(path, **query)
 
 
@@ -57,6 +62,7 @@ class Exposure:
         group_id=None,
         channel_id=None,
         legacy_root=None,
+        on_applied=None,
     ):
         self.model, self.protocol = np.model_name(model), protocol
         np.protocol_profile(protocol)
@@ -64,13 +70,22 @@ class Exposure:
         self.private, self.state = Path(private), Path(state)
         self.path = self.private / (self.slug + ".json")
         self.guard = guard
+        self.on_applied = on_applied
         self.owner = str(owner)
-        self.buyer, self.admin = Guarded(buyer, self.check), Guarded(admin, self.check)
+        self.buyer = Guarded(buyer, self.check, self.check_budget)
+        self.admin = Guarded(admin, self.check, self.check_budget)
         self.primary, self.gid, self.cid = primary, group_id, channel_id
         self.legacy_root = Path(legacy_root) if legacy_root else None
         self.window, self.record, self.probe_gid = None, {}, None
+        self.preparation_deadline = None
+        self.invalidated = False
+
+    def check_budget(self):
+        if self.preparation_deadline is not None and time.monotonic() >= self.preparation_deadline:
+            raise preparation.PreparationTimeout()
 
     def check(self):
+        self.check_budget()
         if self.guard is not None:
             try:
                 current = self.guard()
@@ -137,6 +152,10 @@ class Exposure:
             aid = tx["account_id"]
             member = (head.get("members") or {}).get(str(aid), {})
             proof = self.record.get("proofs", {}).get(head["revision"], {}).get(str(aid), {})
+            prepared = self.record.get("binding_checks", {}).get(purchasing.identity(tx["candidate"]), {})
+            pending_proof = (
+                prepared.get("proof", {}) if prepared.get("state") == "verified" and not member else {}
+            )
             accounts.append(
                 {
                     **tx["candidate"],
@@ -147,6 +166,7 @@ class Exposure:
                     "state": member.get("state", "excluded"),
                     "role": member.get("role", "standby"),
                     "pin_verified_at": None,
+                    **pending_proof,
                     **proof,
                     "applied_revision": head["revision"] if proof else None,
                 }
@@ -170,6 +190,14 @@ class Exposure:
             "protocol": self.protocol,
             "native_protocol": np.NATIVE_PROTOCOL[self.protocol],
             "verified_at": rc.stamp(rc.now_utc()),
+            "preparation": {
+                "version": 1,
+                "checked_at": rc.stamp(rc.now_utc()),
+                "bindings": preparation.bindings(self),
+                "candidates": report.get("enrollment", []),
+                "bootstrap_pending": report.get("bootstrap_pending") is True,
+            },
+            **{k: report[k] for k in ("gate_enabled", "preparation_plan_id") if k in report},
             **{
                 k: report[k]
                 for k in (
@@ -227,35 +255,59 @@ class Exposure:
             after = self.admin.call("GET", f"/admin/accounts/{aid}")
             require((after.get("extra") or {}).get("a6_dispatch_health") == value, "native_unavailable")
 
-    def verify(self, row, tx, *, enroll):
+    def verify(self, row, tx, *, enroll, read_only=False):
         try:
             key, proof = purchasing.proof(
-                self.buyer, self.owner, self.model, self.protocol, row, tx, self.save
+                self.buyer, self.owner, self.model, self.protocol, row, tx, self.save, confirm=not read_only
             )
-            if enroll:
-                account = native.ensure_account(
-                    self.admin, self.model, self.protocol, self.record["group_id"], tx, key, self.save
+            gid = self.record["group_id"]
+            account = (
+                native.ensure_account(self.admin, self.model, self.protocol, gid, tx, key, self.save)
+                if enroll
+                else native.inspect(
+                    self.admin, self.model, self.protocol, tx["account_id"], tx["candidate"], key, gid
                 )
-                self.save()
-            else:
-                account = native.inspect(
-                    self.admin,
-                    self.model,
-                    self.protocol,
-                    tx["account_id"],
-                    tx["candidate"],
-                    key,
-                    self.record["group_id"],
-                )
-        except Pending as exc:
-            if str(exc) in ("price_changed", "binding_unverified"):
+            )
+            hold = (account.get("extra") or {}).get("a6_dispatch_health")
+            if hold and hold.get("source") != "procurement-proof-v1":
+                require(native.when(hold["until"]) <= rc.now_utc(), "native_member_unavailable")
+            require(np.available_now(account, self.model, rc.now_utc()), "native_member_unavailable")
+        except preparation.FAILURES as exc:
+            preparation.remember(self, tx, error=exc)
+            if (
+                tx.get("bound")
+                and self.preparation_deadline is None
+                and isinstance(exc, Pending)
+                and str(exc) in ("price_changed", "binding_unverified", "native_member_unavailable")
+            ):
+                self.invalidated = True
+            if (
+                not read_only
+                and isinstance(exc, Pending)
+                and str(exc) in ("price_changed", "binding_unverified")
+            ):
                 self.held(tx, enable=False)
             raise
-        hold = (account.get("extra") or {}).get("a6_dispatch_health")
-        if hold and hold.get("source") != "procurement-proof-v1":
-            require(native.when(hold["until"]) <= rc.now_utc(), "native_member_unavailable")
-        require(np.available_now(account, self.model, rc.now_utc()), "native_member_unavailable")
+        preparation.remember(self, tx, proof=proof)
         return proof
+
+    def transaction(self, row):
+        name = purchasing.identity(row)
+        checks = self.record.get("binding_checks", {})
+        incumbent = self.record["bindings"].get(name)
+        if incumbent and incumbent.get("bound"):
+            return incumbent
+        for other_name, other in self.record["bindings"].items():
+            if other_name == name or other["candidate"]["supplier_id"] != row["supplier_id"]:
+                continue
+            if other.get("bound"):
+                require(checks.get(other_name, {}).get("state") == "unavailable", "incumbent_binding")
+            elif other.get("inherited") or other.get("attempted_at"):
+                raise Pending("binding_unverified")
+        if name not in self.record["bindings"]:
+            self.record["bindings"][name] = purchasing.new_record(self.model, row)
+            self.save()
+        return self.record["bindings"][name]
 
     def publish(self, plan_id, plan, old):
         gid, cid = self.record["group_id"], self.record["channel_id"]
@@ -265,21 +317,7 @@ class Exposure:
         proofs = {}
         rows = plan["accounts"]
         for row in rows:
-            name = purchasing.identity(row)
-            tx = self.record["bindings"].get(name)
-            if tx is None:
-                require(
-                    not any(
-                        other.get("inherited")
-                        and not other.get("bound")
-                        and other["candidate"]["supplier_id"] == row["supplier_id"]
-                        for other in self.record["bindings"].values()
-                    ),
-                    "binding_unverified",
-                )
-                tx = purchasing.new_record(self.model, row)
-                self.record["bindings"][name] = tx
-                self.save()
+            tx = self.transaction(row)
             if not tx.get("bound"):
                 self.verify(row, tx, enroll=True)
             member = {**row, "model": self.model, "account_id": tx["account_id"]}
@@ -357,11 +395,9 @@ class Exposure:
         for row in rows:
             self.held(self.record["bindings"][purchasing.identity(row)], enable=True)
         self.check()
-        report = self.receipt(committed)
-        self.write_scope(report)
-        return report
+        return preparation.prepare(self, committed, plan)
 
-    def reconcile(self, desired, plan_id, plan):
+    def reconcile(self, desired, plan_id, plan, recovery):
         self.check()
         # A stock gateway stores arbitrary channel JSON too. Only this binary-computed admin field
         # proves that the server interprets it. Never send buyer credentials to an unverified route.
@@ -382,6 +418,7 @@ class Exposure:
                 require(not self.record.get("adopted"), "ownership_conflict")
                 return legacy_status(self)
             if not self.record.get("adopted"):
+                require(recovery is None, "ownership_conflict")
                 adopt(self)
         if not desired:
             if not self.record.get("group_started") and not self.record.get("group_id"):
@@ -405,6 +442,30 @@ class Exposure:
             report = self.receipt(head, reason="closed_inflight_possible")
             self.write_scope(report)
             return report
+        if recovery is not None:
+            require(
+                plan is None
+                and plan_id is None
+                and isinstance(recovery, dict)
+                and recovery.get("model") == self.model
+                and recovery.get("protocol") == self.protocol
+                and isinstance(recovery.get("attempt_id"), (int, str))
+                and str(recovery["attempt_id"]).isascii()
+                and str(recovery["attempt_id"]).isdigit()
+                and int(recovery["attempt_id"]) > 0,
+                "plan_unavailable",
+            )
+            native.check_window(recovery)
+            self.window = recovery
+            head = self.old()
+            require(head is not None and bool(self.record.get("bindings")), "ownership_conflict")
+            try:
+                native.verify_slots(self.admin, self.model, self.protocol, head)
+            except (ValueError, KeyError, TypeError, OSError):
+                # A missing incumbent account can itself be the reason to prepare a replacement.
+                # The protected group and channel were read, but this old allocation has no full slot proof.
+                head = {**head, "plan_id": None}
+            return preparation.prepare(self, head, recovery, recovery_id=recovery["attempt_id"])
         require(
             isinstance(plan_id, str)
             and plan_id
@@ -430,7 +491,9 @@ class Exposure:
         self.probe_gid = self.record["group_id"]
         return self.publish(plan_id, plan, old)
 
-    def run(self, desired, plan_id, plan):
+    def run(self, desired, plan_id, plan, *, recovery=None):
+        self.job_deadline = time.monotonic() + int(os.getenv("A6_EXPOSURE_TIMEOUT_SECONDS", "180")) - 3
+        self.invalidated = False
         self.window, self.probe_gid = None, None
         self.private.mkdir(mode=0o700, parents=True, exist_ok=True)
         provision.check_private(self.private, directory=True)
@@ -442,19 +505,10 @@ class Exposure:
 
                     legacy_locks(locks, self)
                 try:
-                    return self.reconcile(desired, plan_id, plan)
+                    return self.reconcile(desired, plan_id, plan, recovery)
                 except (Pending, ValueError, bind.Blocked, KeyError, OSError, TypeError) as exc:
                     self.window = None
-                    if isinstance(exc, Pending):
-                        reason = str(exc)
-                    elif isinstance(exc, (bind.APIError, OSError, np.PoolError)):
-                        reason = (
-                            "native_unavailable" if isinstance(exc, np.PoolError) else "provider_unavailable"
-                        )
-                    elif isinstance(exc, bind.Blocked):
-                        reason = "binding_unverified"
-                    else:
-                        reason = "plan_unavailable"
+                    reason = preparation.reason(exc)
                     if reason == "superseded":
                         return result(reason=reason)
                     try:
@@ -463,6 +517,15 @@ class Exposure:
                             native.verify_slots(self.admin, self.model, self.protocol, head)
                             report = self.receipt(head)
                             report.update(status="degraded" if head["enabled"] else "pending", reason=reason)
+                            if (
+                                desired
+                                and not head["enabled"]
+                                and any(b["state"] == "verified" for b in preparation.bindings(self))
+                            ):
+                                report["bootstrap_pending"] = True
+                            self.write_scope(report)
+                            if self.invalidated:
+                                report["replan_required"] = True
                             return report
                     except (ValueError, KeyError, TypeError, OSError):
                         pass

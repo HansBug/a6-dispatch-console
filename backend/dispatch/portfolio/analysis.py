@@ -6,7 +6,8 @@ from collections import Counter
 from datetime import datetime, timezone
 from urllib.parse import urlencode
 
-from dispatch.portfolio.allocation import allocate
+from dispatch.portfolio.allocation import allocate, buyer_terms, revision
+from dispatch.portfolio.incumbents import identity
 from dispatch.portfolio.source import ORIGIN, SEARCH
 
 from dispatch import market
@@ -223,7 +224,36 @@ def market_input(raw, asof):
     return row
 
 
-def plan_detail(spec, snap, policy, catalog, previous=None, events=None):
+def allocation_summary(plan):
+    fields = (
+        "model",
+        "protocol",
+        "revision",
+        "feasible",
+        "reason",
+        "metrics",
+        "continuity_state",
+        "continuity_reasons",
+        "eligible",
+        "eligible_suppliers",
+        "eligible_domains",
+        "merchant_cap",
+        "normal_merchant_cap",
+        "outage_coverage",
+        "requested_forecast_per_hour",
+        "usable_forecast_per_hour",
+        "failovers",
+    )
+    return {
+        **{k: plan[k] for k in fields if k in plan},
+        "accounts": [
+            {k: row[k] for k in ("model", *market.IDENTITY_FIELDS, "share", "role", "domain")}
+            for row in plan["accounts"]
+        ],
+    }
+
+
+def plan_detail(spec, snap, policy, catalog, previous=None, events=None, incumbents=None):
     """Build the public chart document and the exact plan staged for subsequent deployment."""
     model, protocol = spec["model"], spec["protocol"]
     if snap.get("model") != model or snap.get("scope") != "full_public_search":
@@ -237,13 +267,115 @@ def plan_detail(spec, snap, policy, catalog, previous=None, events=None):
     filtered = dict(snap, items=matches)
     events = events or {}
     expiry = dtstamp(snap["asof"] + spec["ttl_seconds"])
-    plan, scores, grid, trace, risk = allocate(filtered, policy, events, previous, expiry)
+    target, scores, grid, trace, risk = allocate(
+        filtered, policy, events, None if incumbents else previous, expiry
+    )
+    target_summary = allocation_summary(target)
+    target_accounts = {identity(r): r for r in target["accounts"]}
+    plan = target.copy()
+    enrollment, blocked, rechecks = [], [], []
+    recovery = None
+    binding_summary = {"binding_source": None}
+    scope = "full_public_search"
+    if incumbents:
+        scope = "bound_pool"
+        binding_summary = incumbents.summary()
+        by_seller = {sid: (cid, lid) for sid, cid, lid in incumbents.available}
+        owned_sellers = {sid for sid, _, _ in incumbents.registered}
+        for key, row in target_accounts.items():
+            if key not in incumbents.available:
+                sid, _, _ = key
+                if sid in owned_sellers:
+                    alternate = dict(row, reason="binding_unavailable")
+                    if sid in by_seller:
+                        alternate.update(
+                            reason="existing_merchant_binding",
+                            bound_channel_id=by_seller[sid][0],
+                            bound_listing_id=by_seller[sid][1],
+                        )
+                    blocked.append(alternate)
+                else:
+                    enrollment.append(row)
+        # Solve independently including exact zero-share bindings that can be used in outage recourse.
+        held = dict(filtered, items=[r for r in matches if identity(r) in incumbents.available])
+        plan, bound_scores, _, trace, risk = allocate(held, policy, events, previous, expiry, grid=grid)
+        ranked = {r["listing_id"]: r for r in scores}
+        ranked.update({r["listing_id"]: r for r in bound_scores})
+        scores = list(ranked.values())
+        # Recover the original contract in place, even when it is not an attractive global target.
+        for row in scores:
+            key = identity(row)
+            if (
+                key in incumbents.registered
+                and key[0] not in by_seller
+                and not {
+                    "unsupported_price",
+                    "unavailable_or_identity",
+                    "protocol_unverified",
+                    "cooldown_or_open",
+                    "reported_no_success",
+                }.intersection(row["exclusions"])
+            ):
+                public_quotes = {
+                    k: row[k]
+                    for k in (
+                        "model",
+                        *market.IDENTITY_FIELDS,
+                        "charge_type",
+                        "pricing_unit",
+                        "pricing_currency",
+                        "price_micros",
+                        "badge",
+                    )
+                }
+                rechecks.append(dict(public_quotes, **buyer_terms(row)))
+
+        # When the global optimum relies on an unavailable incumbent, it may not contain any newcomer.
+        # Find new supply against the surviving contracts instead of endlessly retrying that optimum.
+        if (not plan["feasible"] or plan.get("continuity_state") == "degraded") and blocked:
+            candidates = [r for r in matches if r["supplier_id"] not in owned_sellers]
+            if candidates:
+                prospective = dict(filtered, items=held["items"] + candidates)
+                future = allocate(prospective, policy, events, None, expiry, grid=grid)[0]
+                queued = {r["supplier_id"] for r in enrollment}
+                enrollment.extend(
+                    dict(r, enrollment_basis="recovery_capacity")
+                    for r in future["accounts"]
+                    if r["supplier_id"] not in owned_sellers and r["supplier_id"] not in queued
+                )
+        if not plan["feasible"]:
+            if target["feasible"] or enrollment or rechecks:
+                plan["reason"] = "no_tradeable_bound_capacity"
+            if enrollment or rechecks:
+                recovery = {
+                    "model": model,
+                    "protocol": protocol,
+                    "asof": snap["asof"],
+                    "expires_at": expiry,
+                    "scope": scope,
+                    **binding_summary,
+                    "enrollment_targets": enrollment,
+                    "binding_rechecks": rechecks,
+                }
+    target_summary["blocked_alternatives"] = blocked
+    plan.update(
+        allocation_scope=scope,
+        market_target_revision=target["revision"],
+        enrollment_targets=enrollment,
+        binding_rechecks=rechecks,
+    )
+    plan["revision"] = revision(plan)
+    executable_summary = dict(allocation_summary(plan), scope=scope, **binding_summary)
     selected = {row["listing_id"]: row for row in plan["accounts"]}
     ranked = {row["listing_id"]: row for row in scores}
     listings = []
     for raw in matches:
         lid = raw["listing_id"]
         row = listing(raw, ranked[lid], selected.get(lid, {}), grid)
+        market_pick = target_accounts.get(identity(raw), {})
+        row.update(
+            market_target_share=market_pick.get("share", 0), market_target_role=market_pick.get("role")
+        )
         samples = events.get((raw["channel_id"], lid, raw["supplier_id"]), [])
         row["last_sample_at"] = dtstamp(max(optimize.ts(r["ts"]) for r in samples)) if samples else None
         row["capacity_source"] = ranked[lid].get("capacity_source", "observed_market_traffic")
@@ -273,6 +405,9 @@ def plan_detail(spec, snap, policy, catalog, previous=None, events=None):
         "exclusion_counts": trace["exclusion_counts"],
         "telemetry": telemetry,
         "risk_comparison": risk,
+        "market_target": target_summary,
+        "recovery": recovery,
+        "executable": executable_summary,
         "status": "feasible" if feasible else "infeasible",
     }
     candidates = [
@@ -346,5 +481,5 @@ def plan_detail(spec, snap, policy, catalog, previous=None, events=None):
     }
 
 
-def analyze(spec, snap, policy, catalog, previous=None, events=None):
-    return plan_detail(spec, snap, policy, catalog, previous, events)["evidence"]
+def analyze(spec, snap, policy, catalog, previous=None, events=None, incumbents=None):
+    return plan_detail(spec, snap, policy, catalog, previous, events, incumbents)["evidence"]

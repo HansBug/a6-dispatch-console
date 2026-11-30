@@ -75,7 +75,23 @@ def read_pool(path, *, legacy=False):
             "scope model or protocol differs",
         )
         rc.instant(doc["verified_at"])
-        rc.need(type(doc.get("effective")) is bool, "invalid effective readback")
+        if type(doc.get("effective")) is not bool:
+            # During supply recovery the native gate has a confirmed state while route effectiveness is unknown.
+            prep = doc.get("preparation")
+            attempt, revision = doc.get("preparation_plan_id"), doc.get("applied_revision")
+            rc.need(
+                "effective" in doc
+                and doc["effective"] is None
+                and type(doc.get("gate_enabled")) is bool
+                and isinstance(prep, dict)
+                and type(prep.get("version")) is int
+                and prep["version"] == 1
+                and isinstance(attempt, str)
+                and re.fullmatch(r"[1-9][0-9]*", attempt)
+                and isinstance(revision, str)
+                and re.fullmatch(r"[0-9a-f]{16}", revision),
+                "invalid effective readback",
+            )
     rows = doc["accounts"]
     rc.need(
         isinstance(rows, list) and len(rows) <= MAX_REGISTRY_ACCOUNTS and (rows or not legacy),

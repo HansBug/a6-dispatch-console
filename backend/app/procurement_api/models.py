@@ -51,6 +51,7 @@ class Exposure(Base):
     desired: Mapped[bool]
     opening_attempted: Mapped[bool] = mapped_column(server_default=sa.false())
     effective: Mapped[bool | None]
+    gate_enabled: Mapped[bool | None]
     version: Mapped[int] = mapped_column(sa.BigInteger, server_default="1")
     status: Mapped[str] = mapped_column(sa.Text)
     native_status: Mapped[str | None] = mapped_column(sa.Text)
@@ -59,6 +60,9 @@ class Exposure(Base):
     channel_id: Mapped[int | None] = mapped_column(sa.BigInteger)
     applied_plan_id: Mapped[int | None] = mapped_column(sa.ForeignKey("ws_procurement_attempts.id"))
     applied_revision: Mapped[str | None] = mapped_column(sa.Text)
+    enrollment: Mapped[list] = mapped_column(JSONB, server_default=sa.text("'[]'::jsonb"))
+    enrollment_plan_id: Mapped[int | None] = mapped_column(sa.ForeignKey("ws_procurement_attempts.id"))
+    checkpoint_token: Mapped[UUID | None] = mapped_column(sa.Uuid)
     checked_at: Mapped[datetime | None] = mapped_column(TIME)
     next_run_at: Mapped[datetime | None] = mapped_column(TIME)
     lease_token: Mapped[UUID | None] = mapped_column(sa.Uuid)

@@ -22,11 +22,18 @@ TERMS = {
 }
 
 
+class IssuanceCooldown(Exception):
+    """A new buyer key is temporarily unavailable for this supplier."""
+
+
 class BuyerFixture:
     def __init__(self, products, access):
         self.access = access
         self.tokens, self.pins, self.receipts = {}, {}, {}
         self.products = {sid: p for p in products for sid in p.supplier_ids}
+        self.issuance_barriers = {}
+        self.issuance_attempts = {}
+        self.issuance_refusals = {}
         self.supplier_by_token = {}
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), self.handler())
         self.origin = f"http://127.0.0.1:{self.server.server_port}"
@@ -61,6 +68,9 @@ class BuyerFixture:
                         self.command, parsed.path, query, body, self.headers
                     )
                     code, data = 200, {"success": True, "data": result}
+                except IssuanceCooldown as exc:
+                    code, data = 429, {"success": False, "code": "fixture_issuance_cooldown"}
+                    owner.issuance_refusals.setdefault(exc.args[0], []).append(code)
                 except (AssertionError, ValueError, KeyError, IndexError):
                     code, data = (
                         400,
@@ -109,9 +119,10 @@ class BuyerFixture:
             return {"total": len(rows), "items": rows}
         if method == "POST" and path == "/api/token/batch-create":
             key = headers["Idempotency-Key"]
+            (item,) = body["tokens"]
+            sid = int(item["name"].rsplit("-s", 1)[1])
+            self.issuance_attempts.setdefault(sid, []).append(key)
             if key not in self.receipts:
-                (item,) = body["tokens"]
-                sid = int(item["name"].rsplit("-s", 1)[1])
                 assert (
                     self.products[sid].model == item["model_limits"]
                     and item["model_limits_enabled"] is True
@@ -122,6 +133,11 @@ class BuyerFixture:
                     and not item["cross_group_retry"]
                 )
                 assert item["routing_allow_fallback"] is False
+                if sid in self.issuance_barriers:
+                    submitted, release = self.issuance_barriers[sid]
+                    submitted.set()
+                    assert release.wait(20), "fixture did not release the pending issuance"
+                    raise IssuanceCooldown(sid)
                 tid = 50000 + sid
                 assert tid not in self.tokens
                 self.tokens[tid] = {
@@ -199,26 +215,25 @@ class BuyerFixture:
             return {}
         raise AssertionError((method, path))
 
+    def allocation_row(self, sid, weight):
+        raw = self.offer(sid)
+        return {
+            **TERMS,
+            "model": raw["model_name"],
+            "supplier_id": sid,
+            "channel_id": raw["channel_id"],
+            "listing_id": raw["listing_id"],
+            "price_micros": PRICES.copy(),
+            "badge": "silver",
+            "share": weight,
+            "role": "primary" if weight else "standby",
+            "domain": str(sid),
+        }
+
     def plan(self, product, share):
         now = int(time.time())
-        rows = []
         sids = product.supplier_ids
-        for sid, weight in zip(sids, (share, 1 - share)):
-            raw = self.offer(sid)
-            rows.append(
-                {
-                    **TERMS,
-                    "model": product.model,
-                    "supplier_id": sid,
-                    "channel_id": raw["channel_id"],
-                    "listing_id": raw["listing_id"],
-                    "price_micros": PRICES.copy(),
-                    "badge": "silver",
-                    "share": weight,
-                    "role": "primary" if weight else "standby",
-                    "domain": str(sid),
-                }
-            )
+        rows = [self.allocation_row(sid, weight) for sid, weight in zip(sids, (share, 1 - share))]
         return {
             "model": product.model,
             "protocol": self.offer(sids[0])["test_endpoint"],

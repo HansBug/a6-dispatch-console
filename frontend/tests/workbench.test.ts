@@ -5,7 +5,7 @@ import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query'
 import PrimeVue from 'primevue/config'
 import App from '../src/App.vue'
 import { sessionReady, signedIn } from '../src/control'
-import { allocation, modelRow, off, stamp } from './fixtures/allocation'
+import { allocation, boundAllocation, modelRow, off, stamp } from './fixtures/allocation'
 
 const id = 'sample-model'
 const other = 'another-model'
@@ -105,6 +105,181 @@ describe('authenticated model workbench', () => {
     expect(wrapper!.text()).toContain('2026/01/02 12:30:00')
     expect(wrapper!.text()).toContain('8 笔')
     expect(first.get('[data-supplier-id="17"]').attributes('style')).toContain('rgb(135, 101, 67)')
+    expect(wrapper!.find('section[aria-label="当前派单与全市场目标"]').exists()).toBe(false)
+  })
+  test('keeps the current split serving and compares exact listings with market targets while a key lacks a receipt', async () => {
+    snapshot = boundAllocation(id)
+    open()
+    await readText('当前派单与全市场目标')
+    const section = wrapper!.get('section[aria-label="当前派单与全市场目标"]')
+    expect(section.text()).toContain('方案 #21 已由网关核验，现有商户继续派单')
+    const rows = section.findAll('tbody tr')
+    expect(rows).toHaveLength(5)
+    const row = (listing: number) => rows.find((entry) => entry.text().includes('挂牌 ' + listing))!
+    expect(
+      row(11)
+        .findAll('td')
+        .map((cell) => cell.text()),
+    ).toEqual(['75%', '0%', '派单中'])
+    expect(
+      row(12)
+        .findAll('td')
+        .map((cell) => cell.text()),
+    ).toEqual(['25%', '30%', '派单中'])
+    expect(row(90).text()).toContain('同商户已有可用挂牌')
+    expect(row(90).findAll('td')[0].text()).toBe('0%')
+    expect(row(31).text()).toContain('备选商户')
+    expect(
+      row(31)
+        .findAll('td')
+        .map((cell) => cell.text()),
+    ).toEqual(['0%', '45%', '待准备等待准备回执'])
+    expect(row(32).text()).toContain('目标备用')
+    expect(row(11).get('[data-supplier-id="17"]').attributes('style')).toContain('rgb(135, 101, 67)')
+    expect(row(90).get('[data-supplier-id="17"]').attributes('style')).toContain('rgb(135, 101, 67)')
+    expect(row(31).get('[data-supplier-id="63"]').attributes('style')).toContain('rgb(136, 153, 170)')
+    expect(wrapper!.text()).not.toContain('enrollment_pending')
+  })
+  test('shows a preparation receipt only for the confirmed run and the exact supplier/channel/listing', async () => {
+    const bound = boundAllocation(id)
+    const [candidate, standby] = bound.latest.plan.enrollment_targets
+    const exposure = {
+      ...bound.exposure,
+      enrollment_plan_id: 20,
+      enrollment: [
+        { ...candidate, state: 'ready', reason: null, checked_at: stamp },
+        { ...standby, channel_id: standby.channel_id + 1, state: 'ready', reason: null, checked_at: stamp },
+        { ...standby, state: 'pending', reason: 'issuance_unconfirmed', checked_at: stamp },
+      ],
+    }
+    snapshot = { ...bound, exposure: { ...exposure, status: 'pending', applied_plan_id: 20 } }
+    open()
+    await readText('当前派单与全市场目标')
+    const section = wrapper!.get('section[aria-label="当前派单与全市场目标"]')
+    expect(section.text()).toContain('最近核验的派单方案为 #20')
+    expect(section.text()).toContain('本轮可派份额')
+    expect(section.text()).not.toContain('派单中')
+    expect(section.text()).not.toContain('已核验，待下轮计算')
+    snapshot = { ...bound, exposure }
+    await wrapper!.get('button[aria-label="立即刷新"]').trigger('click')
+    await readText('现有商户继续派单')
+    expect(section.text()).not.toContain('已核验，待下轮计算')
+    snapshot = { ...bound, exposure: { ...exposure, enrollment_plan_id: 21 } }
+    await wrapper!.get('button[aria-label="立即刷新"]').trigger('click')
+    await readText('已核验，待下轮计算')
+    const rows = section.findAll('tbody tr')
+    expect(rows.find((row) => row.text().includes('挂牌 31'))!.text()).toContain('已核验，待下轮计算')
+    const standbyRow = rows.find((row) => row.text().includes('挂牌 32'))!
+    expect(standbyRow.text()).toContain('已发起签发，等待回执')
+    expect(standbyRow.text()).toContain('2026/01/02 12:30:00')
+    expect(standbyRow.text()).not.toContain('已核验，待下轮计算')
+  })
+  test('shows recovery-only receipts and incumbent rechecks without presenting a failed attempt as serving', async () => {
+    const bound = boundAllocation(id)
+    const incumbent = bound.latest.plan.accounts[0]
+    const candidate = {
+      ...incumbent,
+      supplier_id: 91,
+      channel_id: 61,
+      listing_id: 601,
+      share: 0.65,
+      enrollment_basis: 'recovery_capacity',
+    }
+    const recovery = {
+      model: id,
+      protocol: 'responses',
+      scope: 'bound_pool',
+      enrollment_targets: [candidate],
+      binding_rechecks: [incumbent],
+    }
+    const analysis = bound.latest.evidence.analysis
+    const latest = {
+      ...bound.latest,
+      id: 22,
+      plan: null,
+      status: 'infeasible',
+      reason: 'no_tradeable_bound_capacity',
+      evidence: {
+        ...bound.latest.evidence,
+        analysis: {
+          ...analysis,
+          executable: { ...analysis.executable, feasible: false, accounts: [] },
+          ...recovery,
+          recovery,
+        },
+      },
+    }
+    snapshot = {
+      ...bound,
+      status: 'infeasible',
+      latest,
+      exposure: {
+        ...bound.exposure,
+        applied_plan_id: 21,
+        enrollment_plan_id: 22,
+        status: 'pending',
+        enrollment: [{ ...candidate, state: 'ready', checked_at: stamp, reason: null }],
+      },
+    }
+    open()
+    await readText('本轮方案 #22 没有可派容量')
+    const section = wrapper!.get('section[aria-label="当前派单与全市场目标"]')
+    expect(section.text()).toContain('最近核验的派单方案为 #21')
+    expect(section.text()).not.toContain('派单中')
+    const rows = section.findAll('tbody tr')
+    const recoveryRow = rows.find((row) => row.text().includes('挂牌 601'))!
+    expect(recoveryRow.text()).toContain('恢复容量候选')
+    expect(recoveryRow.text()).toContain('已核验，待下轮计算')
+    expect(
+      recoveryRow
+        .findAll('td')
+        .slice(0, 2)
+        .map((cell) => cell.text()),
+    ).toEqual(['0%', '0%'])
+    expect(rows.find((row) => row.get('th').text().includes('挂牌 11'))!.text()).toContain('原绑定待复核')
+    const recovering = snapshot.exposure as Record<string, unknown>
+    snapshot = {
+      ...snapshot,
+      exposure: { ...recovering, applied_plan_id: null, effective: null, status: 'error' },
+    }
+    await wrapper!.get('button[aria-label="立即刷新"]').trigger('click')
+    await readText('网关当前派单状态待核验')
+    expect(section.text()).toContain('已核验，待下轮计算')
+    expect(section.text()).not.toContain('派单中')
+    snapshot = {
+      ...snapshot,
+      exposure: {
+        ...recovering,
+        gate_enabled: true,
+        applied_plan_id: null,
+        effective: null,
+        status: 'error',
+      },
+    }
+    await wrapper!.get('button[aria-label="立即刷新"]').trigger('click')
+    await readText('网关开关已开启，派单能力待核验')
+    expect(section.text()).not.toContain('网关最近回读为已开放')
+    snapshot = {
+      ...snapshot,
+      exposure: { ...recovering, applied_plan_id: null, effective: false, status: 'error' },
+    }
+    await wrapper!.get('button[aria-label="立即刷新"]').trigger('click')
+    await readText('网关最近回读为已关闭')
+    expect(section.text()).not.toContain('现有商户继续派单')
+  })
+  test('shows a partially prepared first opening as dispatchable only until the exact gateway acknowledgment', async () => {
+    const bound = boundAllocation(id)
+    Object.assign(bound.latest.evidence.analysis.executable, { bootstrap_pending: true })
+    snapshot = { ...bound, exposure: { ...off, desired: true, status: 'pending' } }
+    open()
+    await readText('网关最近回读为已关闭')
+    const section = wrapper!.get('section[aria-label="当前派单与全市场目标"]')
+    expect(section.text()).toContain('本轮方案 #21 等待网关核验')
+    expect(section.text()).toContain('本轮可派份额')
+    expect(section.text()).not.toContain('派单中')
+    snapshot = bound
+    await wrapper!.get('button[aria-label="立即刷新"]').trigger('click')
+    await readText('现有商户继续派单')
   })
   test('writes the versioned desire for one model and waits for confirmed effective state', async () => {
     open()

@@ -37,7 +37,7 @@ def reveal(api, tid):
     return provision.full_key(keys[str(tid)])
 
 
-def proof(api, owner, model, protocol, row, record, save):
+def proof(api, owner, model, protocol, row, record, save, *, confirm=True):
     requirements = row.get("buyer_requirements") or {}
     badge = requirements.get("minimum_badge", row.get("minimum_badge", row.get("badge") or "bronze"))
     require(
@@ -64,7 +64,7 @@ def proof(api, owner, model, protocol, row, record, save):
     try:
         if record.get("bound"):
             status = spot_a6.new_status(target)
-            spot_a6.binding(api, owner, target, status, confirm=True)
+            spot_a6.binding(api, owner, target, status, confirm=confirm)
         else:
             status = spot_a6.ensure_new_pin(api, owner, target, record["item"])
     except spot_a6.Condition as exc:
