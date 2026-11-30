@@ -1,6 +1,10 @@
 name: CI
 
-on: [push, pull_request]
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
 permissions:
   contents: read
 concurrency:
@@ -154,6 +158,19 @@ jobs:
         run: |
           docker compose up -d --no-build --wait --wait-timeout 150
           docker compose exec -T api alembic current --check-heads
+          docker compose exec -T collector python -m app.procurement_api.worker --check
+          docker compose exec -T api cat /run/workspace/api/admin.password | python .github/scripts/smoke.py
+      - name: Restart the database and worker and verify recovery
+        run: |
+          for service in db api observer collector portfolio; do
+            id=$(docker compose ps --quiet "$service")
+            test "$(docker inspect --format '{{.HostConfig.RestartPolicy.Name}}' "$id")" = unless-stopped
+          done
+          cluster_id() { docker compose exec -T db psql -U a6workspace -d a6workspace -Atc 'SELECT system_identifier FROM pg_control_system()'; }
+          original=$(cluster_id)
+          docker compose restart db collector
+          docker compose up -d --no-build --wait --wait-timeout 120
+          test "$original" = "$(cluster_id)"
           docker compose exec -T collector python -m app.procurement_api.worker --check
           docker compose exec -T api cat /run/workspace/api/admin.password | python .github/scripts/smoke.py
       - name: Install the integration browser

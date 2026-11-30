@@ -10,6 +10,20 @@ for (const [protocol, protocolName] of [
     const model = 'Fixture-Mix-' + protocol
     const models: ReturnType<typeof modelRow>[] = []
     const data = allocation(model, protocol)
+    Object.assign(data.latest.plan, {
+      continuity_state: 'degraded',
+      normal_merchant_cap: 0.35,
+      merchant_cap: 0.75,
+      usable_forecast_per_hour: 48,
+      requested_forecast_per_hour: 60,
+      continuity_reasons: ['normal_concentration_unattainable', 'full_normal_outage_coverage_unavailable'],
+      outage_coverage: {
+        primary_suppliers: 2,
+        covered_suppliers: 2,
+        full_demand_normal_cap: 0,
+        worst_usable_forecast_per_hour: 12,
+      },
+    })
     let reads = 0
     const queued = { ...data, status: 'queued', latest: null, last_success: null, history: [] }
     await page.route('**/api/**', async (route) => {
@@ -64,6 +78,7 @@ for (const [protocol, protocolName] of [
     await expect(page).toHaveURL(new RegExp('#model/' + model + '/overview$'))
     await expect(page.getByRole('heading', { name: model, exact: true })).toBeVisible()
     await expect(page.getByRole('table', { name: '预计采购分配' })).toContainText('75%', { timeout: 12000 })
+    await expect(page.getByRole('complementary', { name: '采购方案冗余' })).toContainText('本轮上限 75%')
     await expect(page.getByRole('switch', { name: '向 Sub2API 开放' })).not.toBeChecked()
     await page.getByRole('link', { name: '市场分析', exact: true }).click()
     await expect(page.getByRole('heading', { name: '模型市场行情' })).toBeVisible()

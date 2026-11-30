@@ -191,6 +191,8 @@ def listing_quote(api, target):
         raise Condition("price_terms_changed") from None
     expected = target.get("approved_quote", target)
     require(all(quote[k] == expected.get(k) for k in bind.TERMS), "price_terms_changed")
+    if target.get("exact_price"):
+        require(quote == expected, "price_terms_changed")
     return quote
 
 

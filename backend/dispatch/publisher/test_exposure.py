@@ -15,8 +15,12 @@ from dispatch.procurement.test_continuous import OWNER, SpotExchange, SpotNative
 
 class Exchange(SpotExchange):
     def __init__(self, model, protocol):
-        super().__init__({sid: dict(quote(sid, time.time()), model_name=model, test_endpoint=protocol)
-                          for sid in range(1, 7)})
+        super().__init__(
+            {
+                sid: dict(quote(sid, time.time()), model_name=model, test_endpoint=protocol)
+                for sid in range(1, 7)
+            }
+        )
         self.fail_batch = self.fail_pin = False
         self.tokens.clear()
         self.pins.clear()
@@ -38,10 +42,13 @@ class Gateway(SpotNative):
         super().__init__()
         self.fail_stage = self.fail_join = False
         self.trace = []
+        self.capability = 1
 
     def pages(self, path, **query):
         if path == "/admin/groups":
-            return [copy.deepcopy(self.group)] if self.group else []
+            return [{"id": 999, "name": "ordinary default"}] + (
+                [copy.deepcopy(self.group)] if self.group else []
+            )
         return super().pages(path, **query)
 
     def call(self, method, path, body=None):
@@ -50,19 +57,39 @@ class Gateway(SpotNative):
         if method == "PUT" and path.startswith("/admin/groups/"):
             self.group.update(copy.deepcopy(body))
             return copy.deepcopy(self.group)
+        if method == "GET" and path.startswith("/admin/groups/"):
+            row = {"id": 999} if path == "/admin/groups/999" else super().call(method, path, body)
+            return {
+                **row,
+                **({"a6_procurement_gate_version": self.capability} if self.capability is not None else {}),
+            }
         return super().call(method, path, body)
 
 
-def plan_for(api, model, protocol, weights=(.75, .25)):
+def plan_for(api, model, protocol, weights=(0.75, 0.25)):
     rows = []
     for sid, share in enumerate(weights, 1):
         row = api.offers[sid]
-        rows.append({k: row[k] for k in (*native_pool.IDENTITY, *a6_bind.TERMS)} | {
-            "model": model, "price_micros": {k: row[k] for k in a6_bind.PRICE_FIELDS},
-            "share": share, "role": "primary" if share else "standby", "domain": str(sid)})
-    return {"model": model, "protocol": protocol, "accounts": rows, "feasible": True,
-            "asof": int(time.time()), "expires_at": int(time.time()) + 900,
-            "merchant_cap": 1., "failovers": {"1": {"weights": {"2": 1.}}, "2": {"weights": {"1": 1.}}}}
+        rows.append(
+            {k: row[k] for k in (*native_pool.IDENTITY, *a6_bind.TERMS)}
+            | {
+                "model": model,
+                "price_micros": {k: row[k] for k in a6_bind.PRICE_FIELDS},
+                "share": share,
+                "role": "primary" if share else "standby",
+                "domain": str(sid),
+            }
+        )
+    return {
+        "model": model,
+        "protocol": protocol,
+        "accounts": rows,
+        "feasible": True,
+        "asof": int(time.time()),
+        "expires_at": int(time.time()) + 900,
+        "merchant_cap": 1.0,
+        "failovers": {"1": {"weights": {"2": 1.0}}, "2": {"weights": {"1": 1.0}}},
+    }
 
 
 class ExposureTests(unittest.TestCase):
@@ -74,14 +101,23 @@ class ExposureTests(unittest.TestCase):
 
     def make(self, protocol):
         from dispatch.exposure.controller import Exposure
+
         self.native = Gateway()
         self.api = Exchange(self.model, protocol)
         self.plan = plan_for(self.api, self.model, protocol)
-        return Exposure(self.root / "private", self.root / "state", self.model, protocol,
-                        admin=self.native, buyer=self.api, owner=OWNER)
+        return Exposure(
+            self.root / "private",
+            self.root / "state",
+            self.model,
+            protocol,
+            admin=self.native,
+            buyer=self.api,
+            owner=OWNER,
+        )
 
     def test_factory_dark_by_default(self):
         from dispatch.publisher.exposure import reconcile_exposure
+
         with patch.dict("os.environ", {}, clear=True):
             result = reconcile_exposure(self.model, "responses", False, None, None)
             self.assertIs(result["effective"], False)
@@ -92,9 +128,11 @@ class ExposureTests(unittest.TestCase):
             self.assertIs(wanted.get("no_mutation_attempted"), True)
 
     def test_native_gate_weights_and_reopening_on_all_protocols(self):
-        for protocol, native, platform in [("chat", "chat_completions", "openai"),
-                                            ("messages", "messages", "anthropic"),
-                                            ("responses", "responses", "openai")]:
+        for protocol, native, platform in [
+            ("chat", "chat_completions", "openai"),
+            ("messages", "messages", "anthropic"),
+            ("responses", "responses", "openai"),
+        ]:
             with self.subTest(protocol=protocol):
                 self.model = "Case." + protocol
                 worker = self.make(protocol)
@@ -106,17 +144,25 @@ class ExposureTests(unittest.TestCase):
                 head = self.native.channels[0]["features_config"]["a6_dispatch"]["models"][self.model]
                 self.assertIs(head["enabled"], True)
                 self.assertEqual(head["protocol"], native)
-                self.assertEqual([m["share"] for m in head["members"].values()], [.75, .25])
+                self.assertEqual([m["share"] for m in head["members"].values()], [0.75, 0.25])
                 self.assertEqual([a["supplier_id"] for a in result["accounts"]], [1, 2])
                 for row in self.native.accounts.values():
                     self.assertEqual(row["platform"], platform)
                     self.assertEqual(row["credentials"]["model_mapping"], {self.model: self.model})
                     self.assertEqual(row["extra"]["a6_pool"]["protocol"], native)
-                    self.assertEqual(row["credentials"]["base_url"],
-                                     native_pool.A6_BASE_URL.removesuffix("/v1") if protocol=="messages" else native_pool.A6_BASE_URL)
+                    self.assertEqual(
+                        row["credentials"]["base_url"],
+                        native_pool.A6_BASE_URL.removesuffix("/v1")
+                        if protocol == "messages"
+                        else native_pool.A6_BASE_URL,
+                    )
                 first_channel = next(body for _, path, body in self.native.trace if path == "/admin/channels")
-                self.assertIs(first_channel["features_config"]["a6_dispatch"]["models"][self.model]["enabled"], False)
-                first_import = next(body for _, path, body in self.native.trace if path == "/admin/accounts/data")
+                self.assertIs(
+                    first_channel["features_config"]["a6_dispatch"]["models"][self.model]["enabled"], False
+                )
+                first_import = next(
+                    body for _, path, body in self.native.trace if path == "/admin/accounts/data"
+                )
                 self.assertNotIn("concurrency", first_import["data"]["accounts"][0])
                 version = head["revision"]
                 writes = len(self.native.trace)
@@ -127,12 +173,21 @@ class ExposureTests(unittest.TestCase):
                 close = worker.run(False, None, None)
                 self.assertIs(close["effective"], False)
                 self.assertEqual(close["reason"], "closed_inflight_possible")
-                self.assertIs(self.native.channels[0]["features_config"]["a6_dispatch"]["models"][self.model]["enabled"], False)
-                again = worker.run(True, "plan-two", plan_for(self.api, self.model, protocol, (.3,.7)))
+                self.assertIs(
+                    self.native.channels[0]["features_config"]["a6_dispatch"]["models"][self.model][
+                        "enabled"
+                    ],
+                    False,
+                )
+                again = worker.run(True, "plan-two", plan_for(self.api, self.model, protocol, (0.3, 0.7)))
                 self.assertEqual(again["applied_plan_id"], "plan-two")
-                self.assertEqual([a["share"] for a in again["accounts"]], [.3,.7])
+                self.assertEqual([a["share"] for a in again["accounts"]], [0.3, 0.7])
                 self.assertEqual(self.api.tokens, old_keys)
-                state = next(p for p in (self.root / "state").glob("*.json") if json.loads(p.read_text())["model"] == self.model)
+                state = next(
+                    p
+                    for p in (self.root / "state").glob("*.json")
+                    if json.loads(p.read_text())["model"] == self.model
+                )
                 self.assertNotIn("sk-", state.read_text())
                 self.assertNotIn("api_key", state.read_text())
 
@@ -153,17 +208,23 @@ class ExposureTests(unittest.TestCase):
     def test_interrupted_staging_preserves_committed_slots_and_retry_finishes(self):
         worker = self.make("responses")
         original = worker.run(True, "old", self.plan)
-        newer = plan_for(self.api, self.model, "responses", (.1,.9))
+        newer = plan_for(self.api, self.model, "responses", (0.1, 0.9))
         real_call = self.native.call
+
         def interrupt(method, path, body=None):
             if method == "PUT" and path.startswith("/admin/channels/"):
                 raise native_pool.PoolError("timeout before commit")
             return real_call(method, path, body)
+
         with patch.object(self.native, "call", interrupt):
             report = worker.run(True, "new", newer)
         self.assertEqual(report["applied_revision"], original["applied_revision"])
-        self.assertTrue(all(r["extra"]["a6_dispatch_previous"]["revision"] == original["applied_revision"]
-                            for r in self.native.accounts.values()))
+        self.assertTrue(
+            all(
+                r["extra"]["a6_dispatch_previous"]["revision"] == original["applied_revision"]
+                for r in self.native.accounts.values()
+            )
+        )
         self.assertEqual(worker.run(True, "new", newer)["applied_plan_id"], "new")
 
     def test_untracked_native_credential_and_operator_down_cannot_be_published(self):
@@ -187,14 +248,14 @@ class ExposureTests(unittest.TestCase):
         self.assertFalse(self.native.trace)
         self.assertFalse(self.api.receipts)
         worker.guard = lambda: True
-        self.plan["expires_at"] = int(time.time())-1
+        self.plan["expires_at"] = int(time.time()) - 1
         self.assertEqual(worker.run(True, "new", self.plan)["reason"], "stale_plan")
         self.assertFalse(self.api.receipts)
-
 
     def legacy(self):
         from dispatch.exposure.controller import Exposure
         from dispatch.procurement import store
+
         old = self.make("responses")
         receipt = old.run(True, "legacy", self.plan)
         self.assertTrue(receipt["effective"], receipt)
@@ -218,22 +279,41 @@ class ExposureTests(unittest.TestCase):
             del native.accounts[aid]["extra"]["a6_pool"]["protocol"]
             native.accounts[aid]["concurrency"] = 13
             native.accounts[aid]["extra"]["quota_limit"] = 99.25
-            accounts.append({k: row[k] for k in (*native_pool.IDENTITY, "model", "account_id",
-                             *a6_bind.TERMS, "price_micros")})
+            accounts.append(
+                {
+                    k: row[k]
+                    for k in (*native_pool.IDENTITY, "model", "account_id", *a6_bind.TERMS, "price_micros")
+                }
+            )
             tokens[sid], keys[sid] = tid, native.accounts[aid]["credentials"]["api_key"]
             records[sid] = {"token_id": tid, "name": self.api.tokens[tid]["name"]}
-        docs = {"plan": {"version": 1, "model":model, "protocol":"responses", "accounts":accounts},
-                "keys":keys, "tokens":tokens, "ledger":{"version":1, "owner":OWNER,"accounts":records},
-                "import":{"accounts":[]}}
+        docs = {
+            "plan": {"version": 1, "model": model, "protocol": "responses", "accounts": accounts},
+            "keys": keys,
+            "tokens": tokens,
+            "ledger": {"version": 1, "owner": OWNER, "accounts": records},
+            "import": {"accounts": []},
+        }
         store.commit(private, docs)
         store.write_scope(state, store.scope_document(accounts, model, old_group, old_channel))
-        return Exposure(self.root / "new-owner", self.root / "new-scopes", model, "responses",
-                        admin=native, buyer=self.api, owner=OWNER, primary=True,
-                        legacy_root=root, group_id=old_group, channel_id=old_channel), docs
+        return Exposure(
+            self.root / "new-owner",
+            self.root / "new-scopes",
+            model,
+            "responses",
+            admin=native,
+            buyer=self.api,
+            owner=OWNER,
+            primary=True,
+            legacy_root=root,
+            group_id=old_group,
+            channel_id=old_channel,
+        ), docs
 
     def test_takeover_uses_existing_tokens_and_preserves_operator_settings(self):
         import datetime
         from dispatch import reconcile
+
         worker, docs = self.legacy()
         before = copy.deepcopy(self.api.tokens)
         # Old continuous observation can be newer than this market snapshot.
@@ -275,11 +355,13 @@ class ExposureTests(unittest.TestCase):
         self.assertFalse(self.native.trace)
         worker.legacy_root = legacy
         real = self.native.call
+
         def fail_once(method, path, body=None):
             result = real(method, path, body)
             if method == "PUT" and path.startswith("/admin/groups/"):
                 raise native_pool.PoolError("lost group marker acknowledgement")
             return result
+
         with patch.object(self.native, "call", fail_once):
             report = worker.run(False, None, None)
         self.assertEqual(report["reason"], "native_unavailable")
@@ -291,10 +373,12 @@ class ExposureTests(unittest.TestCase):
     def test_off_after_failed_group_write_creates_nothing(self):
         worker = self.make("messages")
         real = self.native.call
+
         def reject(method, path, body=None):
             if path == "/admin/groups" and method == "POST":
                 raise native_pool.PoolError("timeout before creation")
             return real(method, path, body)
+
         with patch.object(self.native, "call", reject):
             worker.run(True, "first", self.plan)
         report = worker.run(False, None, None)
@@ -312,58 +396,118 @@ class ExposureTests(unittest.TestCase):
         self.api.pins[tid]["current_input_price_micros"] = self.api.offers[1]["input_price_micros"]
         self.assertEqual(worker.run(True, "old-price", self.plan)["reason"], "price_changed")
         self.assertTrue(self.native.accounts[1]["extra"]["a6_dispatch_health"])
-        updated = worker.run(True, "new-price", plan_for(self.api, self.model, "chat", (.4,.6)))
+        updated = worker.run(True, "new-price", plan_for(self.api, self.model, "chat", (0.4, 0.6)))
         self.assertEqual(updated["applied_plan_id"], "new-price", updated)
         self.assertIsNone(self.native.accounts[1]["extra"].get("a6_dispatch_health"))
 
-
     def test_absence_after_a_lost_registration_requires_native_listing(self):
         from dispatch.publisher.exposure import reconcile_exposure
-        from dispatch.exposure.controller import Exposure
+
         made = self.make("responses")
         made.run(True, "first", self.plan)
         with patch.dict("os.environ", {}, clear=True):
             unknown = reconcile_exposure(self.model, "responses", False, None, None, verify_absence=True)
             self.assertIsNone(unknown["effective"])
             self.assertEqual(unknown["reason"], "worker_not_configured")
-        settings = {"SUB2API_ADMIN_KEY":"local-fixture", "A6_EXPOSURE_PRIVATE_DIR":str(self.root/"elsewhere"),
-                    "A6_EXPOSURE_STATE_DIR":str(self.root/"state")}
-        with patch.dict("os.environ", settings, clear=True), patch("dispatch.native_pool.Admin", return_value=self.native):
+        settings = {
+            "SUB2API_ADMIN_KEY": "local-fixture",
+            "A6_EXPOSURE_PRIVATE_DIR": str(self.root / "elsewhere"),
+            "A6_EXPOSURE_STATE_DIR": str(self.root / "state"),
+        }
+        with (
+            patch.dict("os.environ", settings, clear=True),
+            patch("dispatch.native_pool.Admin", return_value=self.native),
+        ):
             blocked = reconcile_exposure(self.model, "responses", False, None, None, verify_absence=True)
             self.assertIsNone(blocked["effective"])
             self.assertEqual(blocked["reason"], "ownership_conflict")
             missing = reconcile_exposure("Another-Model", "responses", False, None, None, verify_absence=True)
             self.assertIs(missing["effective"], False)
-            closed = reconcile_exposure(self.model, "responses", False, None, None, verify_absence=True,
-                                        group_id=made.record["group_id"], channel_id=made.record["channel_id"])
+            closed = reconcile_exposure(
+                self.model,
+                "responses",
+                False,
+                None,
+                None,
+                verify_absence=True,
+                group_id=made.record["group_id"],
+                channel_id=made.record["channel_id"],
+            )
             self.assertIsNone(closed["effective"])
 
     def test_native_credential_alone_can_close_an_established_group(self):
         from dispatch.publisher.exposure import reconcile_exposure
+
         worker = self.make("chat")
         report = worker.run(True, "actual", self.plan)
-        with patch.dict("os.environ", {"A6_EXPOSURE_PRIVATE_DIR":str(worker.private),
-                 "A6_EXPOSURE_STATE_DIR":str(worker.state),"SUB2API_ADMIN_KEY":"fixture"}, clear=True), \
-                patch("dispatch.native_pool.Admin", return_value=self.native):
-            closed = reconcile_exposure(self.model, "chat", False, None, None,
-                                        group_id=report["group_id"], channel_id=report["channel_id"], verify_absence=True)
+        with (
+            patch.dict(
+                "os.environ",
+                {
+                    "A6_EXPOSURE_PRIVATE_DIR": str(worker.private),
+                    "A6_EXPOSURE_STATE_DIR": str(worker.state),
+                    "SUB2API_ADMIN_KEY": "fixture",
+                },
+                clear=True,
+            ),
+            patch("dispatch.native_pool.Admin", return_value=self.native),
+        ):
+            closed = reconcile_exposure(
+                self.model,
+                "chat",
+                False,
+                None,
+                None,
+                group_id=report["group_id"],
+                channel_id=report["channel_id"],
+                verify_absence=True,
+            )
         self.assertIs(closed["effective"], False, closed)
-
 
     def test_quote_only_model_reaches_native_through_real_optimizer_and_stops_on_live_circuit(self):
         from dispatch import model_planning
+
         now = int(time.time())
         worker = self.make("messages")
         offer = self.api.offers[1]
-        offer.update(authenticity_guaranteed=False, authenticity_guarantee_badge_key="none",
-                     p50_ttft_ms=None, b24=[], last_success_at=None)
-        meta = {"count":1,"total":1,"asof":now,"effective_query":{"model":self.model,"page":1,"page_size":100,
-                "route_status":"all","exclude_unavailable":False,"include_seed":True,"supplier_id":0,"channel_id":0}}
-        snap = {"schema":1,"scope":"full_public_search","model":self.model,
-                "asof":now,"asof_end":now,"exact_listings":1,"public_search_total":1,"items":[offer],
-                "pages":[meta],"bulk":{**meta, "effective_query":{**meta["effective_query"],"page_size":500}}}
-        with patch.object(model_planning.Collector, "collect", return_value=snap), \
-                patch.object(model_planning.Collector, "catalog", return_value={}):
+        offer.update(
+            authenticity_guaranteed=False,
+            authenticity_guarantee_badge_key="none",
+            p50_ttft_ms=None,
+            b24=[],
+            last_success_at=None,
+        )
+        meta = {
+            "count": 1,
+            "total": 1,
+            "asof": now,
+            "effective_query": {
+                "model": self.model,
+                "page": 1,
+                "page_size": 100,
+                "route_status": "all",
+                "exclude_unavailable": False,
+                "include_seed": True,
+                "supplier_id": 0,
+                "channel_id": 0,
+            },
+        }
+        snap = {
+            "schema": 1,
+            "scope": "full_public_search",
+            "model": self.model,
+            "asof": now,
+            "asof_end": now,
+            "exact_listings": 1,
+            "public_search_total": 1,
+            "items": [offer],
+            "pages": [meta],
+            "bulk": {**meta, "effective_query": {**meta["effective_query"], "page_size": 500}},
+        }
+        with (
+            patch.object(model_planning.Collector, "collect", return_value=snap),
+            patch.object(model_planning.Collector, "catalog", return_value={}),
+        ):
             generation = model_planning.compute_model_plan(self.model, "messages", state_root=self.root)
         self.assertEqual(generation["status"], "ready", generation)
         plan = generation["plan"]
@@ -372,13 +516,14 @@ class ExposureTests(unittest.TestCase):
         report = worker.run(True, "unmeasured", plan)
         self.assertEqual(report["status"], "open", report)
         self.assertEqual(report["accounts"][0]["share"], 1)
-        offer["circuit_status"] = {"state":"open"}
+        offer["circuit_status"] = {"state": "open"}
         inaccessible = worker.run(True, "superseding", plan)
         self.assertEqual(inaccessible["reason"], "binding_unverified")
         self.assertNotEqual(inaccessible["applied_plan_id"], "superseding")
 
     def test_legacy_unfinished_orders_are_reserved_and_resume_with_the_original_receipt(self):
         from dispatch.procurement import spot_a6, store
+
         worker, docs = self.legacy()
         temp = worker.legacy_root / "private" / "procurement"
         pending = {}
@@ -386,28 +531,49 @@ class ExposureTests(unittest.TestCase):
             candidate = {k: self.api.offers[sid][k] for k in native_pool.IDENTITY}
             item = spot_a6.new_item(self.model, candidate)
             started = int(time.time()) - (100 if sid == 3 else 100000)
-            tx = {"id": (str(sid) * 48), "model": self.model, "item": item, "candidate": candidate,
-                  "token_id": None, "attempted_at": started}
+            tx = {
+                "id": (str(sid) * 48),
+                "model": self.model,
+                "item": item,
+                "candidate": candidate,
+                "token_id": None,
+                "attempted_at": started,
+            }
             pending[str(sid)] = tx
             if sid == 3:
                 self.api.add(77, {**item, "created_time": started})
-        store.write(temp / "continuous-enrollments.json", {"version":1, "model":self.model, "profile":"continuous",
-                    "group_id":worker.gid,"channel_id":worker.cid,"owner":OWNER,"pending":pending})
+        store.write(
+            temp / "continuous-enrollments.json",
+            {
+                "version": 1,
+                "model": self.model,
+                "profile": "continuous",
+                "group_id": worker.gid,
+                "channel_id": worker.cid,
+                "owner": OWNER,
+                "pending": pending,
+            },
+        )
         before = len(self.api.receipts)
         report = worker.run(True, "takeover", self.plan)
         self.assertEqual(report["applied_plan_id"], "takeover", report)
         self.assertEqual(len(self.api.receipts), before)
         inherited = worker.record["bindings"]
         self.assertEqual(inherited["3:30:300"]["token_id"], 77)
-        self.assertEqual(inherited["4:40:400"]["id"], "4"*48)
+        self.assertEqual(inherited["4:40:400"]["id"], "4" * 48)
+
         def substitute(sid):
             plan = copy.deepcopy(self.plan)
             old = plan["accounts"][1]
             off = self.api.offers[sid]
-            old.update({k: off[k] for k in native_pool.IDENTITY}, domain=str(sid),
-                       price_micros={k:off[k] for k in a6_bind.PRICE_FIELDS})
-            plan["failovers"] = {"1":{"weights":{str(sid):1}},str(sid):{"weights":{"1":1}}}
+            old.update(
+                {k: off[k] for k in native_pool.IDENTITY},
+                domain=str(sid),
+                price_micros={k: off[k] for k in a6_bind.PRICE_FIELDS},
+            )
+            plan["failovers"] = {"1": {"weights": {str(sid): 1}}, str(sid): {"weights": {"1": 1}}}
             return plan
+
         resumed = worker.run(True, "include-old-order", substitute(3))
         self.assertEqual(resumed["applied_plan_id"], "include-old-order", resumed)
         self.assertEqual(len(self.api.receipts), before)
@@ -415,3 +581,76 @@ class ExposureTests(unittest.TestCase):
         expired = worker.run(True, "expired-uncertain-order", substitute(4))
         self.assertNotEqual(expired["applied_plan_id"], "expired-uncertain-order")
         self.assertEqual(len(self.api.receipts), before)
+
+    def test_channel_timeout_after_commit_is_resolved_from_native_readback(self):
+        worker = self.make("responses")
+        original = self.native.call
+
+        def lose_result(method, path, body=None):
+            value = original(method, path, body)
+            if method == "PUT" and path.startswith("/admin/channels/"):
+                raise native_pool.PoolError("lost response after committed native write")
+            return value
+
+        with patch.object(self.native, "call", lose_result):
+            done = worker.run(True, "one", self.plan)
+        self.assertEqual(done["status"], "open", done)
+        self.assertEqual(done["applied_plan_id"], "one")
+
+    def test_foreign_health_hold_and_changed_instance_cannot_be_published(self):
+        worker = self.make("chat")
+        self.native.base = "https://gateway-one.invalid/api/v1"
+        initial = worker.run(True, "valid", self.plan)
+        self.assertTrue(initial["effective"])
+        row = self.native.accounts[1]
+        hold = {
+            "version": 1,
+            "model": self.model,
+            "supplier_id": 1,
+            "channel_id": 10,
+            "listing_id": 100,
+            "until": "9999-01-01T00:00:00Z",
+        }
+        row["extra"]["a6_dispatch_health"] = hold
+        result = worker.run(True, "unavailable", self.plan)
+        self.assertEqual(result["reason"], "native_member_unavailable")
+        self.assertEqual(row["extra"]["a6_dispatch_health"], hold)
+        self.native.base = "https://gateway-two.invalid/api/v1"
+        before = len(self.native.trace)
+        mismatch = worker.run(False, None, None)
+        self.assertEqual(mismatch["reason"], "ownership_conflict")
+        self.assertEqual(len(self.native.trace), before)
+
+    def test_binary_gate_capability_precedes_registration_and_protects_after_downgrade(self):
+        worker = self.make("messages")
+        for invalid in (None, 0, True, "1", 2):
+            with self.subTest(capability=invalid):
+                self.native.capability = invalid
+                report = worker.run(True, "one", self.plan)
+                self.assertEqual(report["reason"], "incompatible_gateway", report)
+                self.assertIsNone(report["effective"])
+                self.assertFalse(self.native.trace)
+                self.assertFalse(self.api.receipts)
+        self.native.capability = 1
+        self.assertTrue(worker.run(True, "one", self.plan)["effective"])
+        before = len(self.native.trace)
+        self.native.capability = None
+        closed = worker.run(False, None, None)
+        self.assertIsNone(closed["effective"])
+        self.assertEqual(closed["reason"], "incompatible_gateway")
+        self.assertEqual(before, len(self.native.trace))
+
+    def test_legacy_binary_can_be_observed_but_cannot_be_claimed(self):
+        worker, _ = self.legacy()
+        root = worker.legacy_root
+        self.native.trace.clear()
+        self.native.capability = None
+        worker.legacy_root = None
+        observed = worker.run(True, "new", self.plan)
+        self.assertTrue(observed["effective"])
+        self.assertEqual(observed["status"], "legacy")
+        worker.legacy_root = root
+        denied = worker.run(False, None, None)
+        self.assertEqual(denied["reason"], "incompatible_gateway")
+        self.assertFalse((root / "state/exposure-owner.json").exists())
+        self.assertFalse(self.native.trace)

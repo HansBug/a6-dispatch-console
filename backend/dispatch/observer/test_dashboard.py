@@ -1,4 +1,5 @@
 import copy
+import gzip
 import hashlib
 import http.client
 import json
@@ -951,6 +952,33 @@ class DashboardTest(unittest.TestCase):
                 closed = app.overview(1)
                 self.assertEqual((closed["routing"]["state"], closed["routing"]["reason"]), ("halted", "exposure_closed"))
                 self.assertFalse(closed["routing"]["serving"])
+
+    def test_insights_reads_scoped_compressed_quotes_with_market_windows_and_native_bindings(self):
+        asof = int(self.now.timestamp()) - 60
+        cells = [{"t": asof - (6 - index) * 7200, "k": 9, "s": 10} for index in range(6)]
+        offer = {**self.scope[0], "model_name": self.model, "test_endpoint": "responses",
+                 "pricing_currency": "USD", "pricing_unit": "per_1m_tokens", "charge_type": "per_token",
+                 "listing_availability": 1, "input_price_micros": 875000, "cache_hit_state": "rate",
+                 "cache_hit_rate_24h": 2500, "b24": cells, "private_note": "secret-snapshot"}
+        unbound = {**offer, "supplier_id": 28, "channel_id": 32, "listing_id": 45}
+        path = self.state / "market.json.gz"
+        snapshot = dict(schema=1, model=self.model, scope="full_public_search", asof=asof, asof_end=asof + 1,
+                        public_search_total=2, exact_listings=2, items=[offer, unbound])
+        path.write_bytes(gzip.compress(json.dumps(snapshot).encode()))
+        client, auth = self.observer_client()
+        response = client.get("/api/insights?hours=1", headers=auth)
+        self.assertEqual(response.status_code, 200)
+        market = response.json()["market"]
+        self.assertTrue(market["is_decision_source"])
+        self.assertEqual((market["exact_listings"], market["supplier_count"]), (2, 2))
+        bound, quote = market["listings"]
+        self.assertEqual((bound["account_id"], quote["account_id"]), (1, None))
+        self.assertEqual((bound["prices"]["input"], bound["cache_constraint_index"]), (.875, .25))
+        self.assertEqual([(w["k"], w["n"]) for w in bound["windows"]], [(18, 20)] * 3)
+        self.assertNotIn("secret-", response.text)
+        path.write_bytes(gzip.compress(json.dumps({**snapshot, "items": [offer, {**unbound, "model_name": "other"}]}).encode()))
+        invalid = self.app.insights(1)["market"]
+        self.assertEqual((invalid["status"], invalid["listings"]), ("invalid", []))
 
     def test_market_allocation_sources_and_expiry_follow_worker_snapshot(self):
         model = "Market.Only"

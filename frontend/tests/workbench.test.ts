@@ -150,6 +150,29 @@ describe('authenticated model workbench', () => {
     expect(wrapper!.get('[role="switch"][aria-label="向 Sub2API 开放"]').attributes('disabled')).toBeDefined()
     expect(wrapper!.find('a[href="#models/new"]').exists()).toBe(false)
   })
+  test('explains an incompatible gateway and keeps a failed close unconfirmed', async () => {
+    snapshot = {
+      ...plan,
+      exposure: {
+        ...off,
+        desired: false,
+        effective: null,
+        checked_at: null,
+        status: 'error',
+        reason: 'incompatible_gateway',
+      },
+    }
+    open()
+    await readText('发布失败')
+    const card = wrapper!.get('.exposure-card')
+    expect(card.text()).toContain(
+      '请升级到支持 Responses、Chat Completions 和 Messages 三种协议采购调度的版本',
+    )
+    expect(card.text()).toContain('待核验')
+    expect(card.text()).not.toContain('incompatible_gateway')
+    expect(card.text()).not.toContain('已关闭')
+    expect(card.get('[role="switch"]').attributes('aria-checked')).toBe('false')
+  })
   test('takes a queued first calculation through read failure and retry without inventing shares', async () => {
     allocationFailure = true
     snapshot = { ...snapshot, status: 'queued', latest: null, last_success: null, history: [] }
@@ -316,5 +339,85 @@ describe('authenticated model workbench', () => {
     await readText('发布中')
     expect(updates).toEqual([{ desired: true, expected_version: 2 }])
     expect(wrapper!.text()).not.toContain('已生效')
+  })
+  test('an unpublished degraded plan explains its relaxed cap, usable load and single-outage coverage beside shares', async () => {
+    const plan = allocation(id)
+    const latest = {
+      ...plan.latest,
+      plan: {
+        ...plan.latest.plan,
+        continuity_state: 'degraded',
+        normal_merchant_cap: 0.35,
+        merchant_cap: 0.875,
+        requested_forecast_per_hour: 60,
+        usable_forecast_per_hour: 48,
+        continuity_reasons: [
+          'normal_concentration_unattainable',
+          'insufficient_evidenced_capacity',
+          'full_normal_outage_coverage_unavailable',
+        ],
+        outage_coverage: {
+          primary_suppliers: 2,
+          covered_suppliers: 2,
+          full_demand_normal_cap: 0,
+          worst_usable_forecast_per_hour: 12,
+        },
+        accounts: plan.latest.plan.accounts.map((row, i) => ({ ...row, share: i ? 0.125 : 0.875 })),
+      },
+    }
+    snapshot = { ...plan, latest, last_success: latest }
+    open()
+    await readText('87.5%')
+    const risk = wrapper!.get('[aria-label="采购方案冗余"]')
+    for (const text of [
+      '集中度已放宽',
+      '常态上限 35%',
+      '本轮上限 87.5%',
+      '可承接 48',
+      '预测需求 60',
+      'N−1',
+      '可接管 2 / 2',
+      '全负载 0 / 2',
+      '最差可承接 12',
+    ])
+      expect(risk.text()).toContain(text)
+    expect(wrapper!.get('.exposure-card').text()).toContain('未开放')
+    const shares = wrapper!.get('table[aria-label="预计采购分配"]')
+    expect(
+      risk.element.compareDocumentPosition(shares.element) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy()
+  })
+
+  test('outage-only degradation keeps the ordinary cap and shows zero backup capacity explicitly', async () => {
+    const plan = allocation(id)
+    const latest = {
+      ...plan.latest,
+      plan: {
+        ...plan.latest.plan,
+        continuity_state: 'degraded',
+        normal_merchant_cap: 0.35,
+        merchant_cap: 0.35,
+        requested_forecast_per_hour: 60,
+        usable_forecast_per_hour: 60,
+        continuity_reasons: ['full_normal_outage_coverage_unavailable'],
+        accounts: [
+          { ...plan.latest.plan.accounts[0], share: 0.34 },
+          { ...plan.latest.plan.accounts[1], share: 0.33 },
+          { ...plan.latest.plan.accounts[1], supplier_id: 43, listing_id: 13, share: 0.33 },
+        ],
+        outage_coverage: {
+          primary_suppliers: 3,
+          covered_suppliers: 0,
+          full_demand_normal_cap: 0,
+          worst_usable_forecast_per_hour: 0,
+        },
+      },
+    }
+    snapshot = { ...plan, latest }
+    open()
+    await readText('采购冗余降级')
+    const risk = wrapper!.get('[aria-label="采购方案冗余"]')
+    expect(risk.text()).not.toContain('集中度已放宽')
+    expect(risk.text()).toContain('最差可承接 0')
   })
 })

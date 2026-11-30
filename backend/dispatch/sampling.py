@@ -282,16 +282,27 @@ def scoped_failure_rows(inputs, edges, usage, inventory, tokens, pool):
     # Every upstream error must refer to the same final request. Recovered failures are not extra attempts.
     by_id = {r["id"]: r for r in upstream}
     eligible = []
+    final_by_id = {}
     for row in requests:
         r = by_id.get(row.get("error_id"))
         if not r or r.get("request_id") != row.get("request_id") or not bj.identifier(row.get("request_id")):
             continue
         if row.get("model") == pool.model:
             eligible.append(row)
+            final_by_id[row["error_id"]] = row
     success = {(r["account_id"], r.get("request_id")) for r in usage}
     result = []
     for row in tm.provider_failures(eligible, upstream, edges, inventory, tokens):
-        native = by_id[int(row["request_id"].removeprefix("ops-final-"))]
+        error_id = int(row["request_id"].removeprefix("ops-final-"))
+        native = by_id[error_id]
+        final = final_by_id[error_id]
+        duration = final.get("duration_ms")
+        row["duration_ms"] = duration if bj.integer(duration) else None
+        if row["duration_ms"] is not None:
+            row["ts"] = rc.stamp(rc.instant(final["created_at"]) - timedelta(milliseconds=duration))
+        row["stream"] = final.get("stream") if type(final.get("stream")) is bool else None
+        if row["stream"] is True and bj.integer(final.get("first_token_ms")):
+            row["ttft_ms"] = final["first_token_ms"]
         rid = native["request_id"]
         if any((row["account_id"], ref) in success for ref in (rid, "client:" + rid)):
             continue
@@ -374,11 +385,15 @@ def collect(state, folder, pool, native, buyer, now, quota, window, limit):
     cutoff = end - timedelta(hours=window)
     marker = folder / "telemetry.json"
     old = rc.read_json(marker) if marker.exists() else {}
+    ownership = rc.revision(
+        [[r.get(k) for k in (*IDENTITY, "token_id")] for r in sorted(members, key=lambda r: r["account_id"])]
+    )
+    continuing = old.get("binding_revision") == ownership and all(old.get(k) == v for k, v in context.items())
     start = cutoff
-    if all(old.get(k) == v for k, v in context.items()) and old.get("complete_through"):
+    if continuing and old.get("complete_through"):
         start = max(cutoff, min(end, rc.instant(old["complete_through"])) - timedelta(minutes=15))
     states = {}
-    old_sources = old.get("source_through", {}) if all(old.get(k) == v for k, v in context.items()) else {}
+    old_sources = old.get("source_through", {}) if continuing else {}
     source_through = dict(old_sources)
 
     def since(stage):
@@ -600,7 +615,7 @@ def collect(state, folder, pool, native, buyer, now, quota, window, limit):
         if complete and watermark is not None
         else None
     )
-    previous_end = old.get("complete_through") if all(old.get(k) == v for k, v in context.items()) else None
+    previous_end = old.get("complete_through") if continuing else None
     report = dict(
         **context,
         status="observed" if complete else "partial",
@@ -611,6 +626,7 @@ def collect(state, folder, pool, native, buyer, now, quota, window, limit):
         sources=states,
         complete_through=rc.stamp(completed) if completed else previous_end,
         source_through=source_through,
+        binding_revision=ownership,
         native_dispatch_available=states["native_dispatch"],
         edge_attempts=len(events),
         native_usage_rows=len(receipts) if states["native_usage"] else None,

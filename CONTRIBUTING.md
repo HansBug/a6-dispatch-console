@@ -14,6 +14,8 @@ export OPENBLAS_NUM_THREADS=1 A6_HIGHS_THREADS=1
 
 For the authenticated browser flow, run the integration fixture from the repository root. It starts real PostgreSQL, FastAPI and the worker and uses a local marketplace with known answers. The Vue tests also exercise all three protocol forms in Chromium. [Full-stack test](e2e/README.md)
 
+When changing the native publishing contract, run the Python publisher against a locally built copy of the companion gateway. The fixture creates native groups and accounts, sends independent JSON and streaming requests, then reconciles supplier receipts with Sub2API usage and buyer debits. [Native publication fixture](e2e/native_publication/README.md)
+
 Group changes to the API, its ORM state and its Vue consumer in one pull request. Add an example of the visible behavior and the commands used to verify it. Include migration and recovery notes when a release changes persistent state. Exercise registry and scheduler changes with the same model and protocol in both the request and the upstream receipt.
 
 Operator secrets belong in the deployment's private configuration. Reproduce issues with anonymous fixtures, synthetic keys and aggregate measurements. [Project instructions](CLAUDE.md)

@@ -101,6 +101,16 @@ export function allocationScenarios(r: ScenarioRoute): Scenario[] {
 }
 export function pressureMode(kind: unknown) { return kind === 'isolated_native_direct' ? 'direct' : kind === 'isolated_native_synthetic' ? 'historical' : 'unknown' }
 const translations: Record<string,string> = {
+  exposure_closed:'已关闭对外服务',
+  normal_concentration_unattainable: '当前供给无法满足常态集中度',
+  insufficient_evidenced_capacity: '已知容量不足以承接全部预测需求',
+  full_normal_outage_coverage_unavailable: '有停供场景无法在常态集中度下承接全部负载',
+  market_badge_below_preference: '挂牌认证低于优选等级', market_first_token_unmeasured: '挂牌首字时间尚无实测',
+  market_history_below_preference: '挂牌历史样本低于优选标准', recent_success_from_native:'近期成功来自原生实测',
+  thin_market_history_native_evidence: '市场样本偏少，已参考原生实测容量', ttft_from_native:'首字时间采用原生实测',
+  slow_merchant_required: '需要使用首字较慢的商户', native_evidence_required: '部分商户依赖本地实测准入',
+  portfolio_quality_target_unattainable: '预计交付质量低于目标',
+  unmeasured_capacity: '部分容量依据需求先验估计', market_cache_target_unattainable: '已知供给未达到市场缓存目标',
   no_exact_model_protocol_listings: '没有匹配此型号和协议的挂牌',
   no_supply: '没有可用商户',
   market_snapshot_expired: '市场快照已过期，等待重新采集', invalid_market_snapshot: '市场快照不完整',
@@ -108,6 +118,7 @@ const translations: Record<string,string> = {
   market_unavailable: '暂时无法获取市场挂牌', telemetry_unavailable: '暂时无法读取近期实测',
   awaiting_fresh_plan: '等待最新可行的采购方案', superseded: '设置已有更新，等待下一次回读',
   native_readback_unverified: '原生网关尚未确认配置', native_write_failed: '原生网关配置写入失败',
+  incompatible_gateway: '当前 Sub2API 网关缺少模型开关能力。请升级到支持 Responses、Chat Completions 和 Messages 三种协议采购调度的版本，再重试发布。',
   native_unavailable: '原生网关暂时不可用', provider_unavailable: '供应商接口暂时不可用',
   ownership_conflict: '原生资源与登记的归属不一致', binding_unverified: '商户渠道绑定尚待核验',
   price_changed: '挂牌价格已变更，等待重算', plan_unavailable: '采购方案暂时不可用',

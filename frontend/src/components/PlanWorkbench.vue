@@ -18,6 +18,7 @@ import {
   timeText,
   usd,
 } from '../presentation'
+import { sellerColor } from '../merchantVisuals'
 import SellerMark from './SellerMark.vue'
 
 const props = defineProps<{ allocation: ModelAllocation }>()
@@ -27,6 +28,12 @@ const evidence = computed(() =>
   props.allocation.latest?.evidence?.market ? props.allocation.latest.evidence : shown.value?.evidence,
 )
 const telemetry = computed(() => evidence.value?.analysis?.telemetry)
+const strategy = computed(() => shown.value?.plan)
+const relaxedCap = computed(() => {
+  const normal = strategy.value?.normal_merchant_cap,
+    limit = strategy.value?.merchant_cap
+  return finite(normal) && finite(limit) && limit > normal + 1e-8
+})
 const estimates = computed(() => (shown.value ? merchantEstimates(shown.value) : []))
 const exposure = computed(() => props.allocation.exposure)
 const change = useExposureChange()
@@ -111,6 +118,39 @@ function setDesired(desired: boolean) {
         <p v-if="!current && shown" class="notice">
           <strong>上次可行方案</strong> · {{ timeText(shown.calculated_at) }}
         </p>
+        <aside v-if="strategy?.continuity_state === 'degraded'" class="plan-risk" aria-label="采购方案冗余">
+          <strong>采购冗余降级</strong>
+          <dl>
+            <div>
+              <dt>{{ relaxedCap ? '单商户集中度已放宽' : '单商户集中度' }}</dt>
+              <dd>
+                常态上限 {{ fraction(strategy.normal_merchant_cap) }} · 本轮上限
+                {{ fraction(strategy.merchant_cap) }}
+              </dd>
+            </div>
+            <div>
+              <dt>每小时负载</dt>
+              <dd>
+                可承接 {{ numberText(strategy.usable_forecast_per_hour, 2) }} 次 · 预测需求
+                {{ numberText(strategy.requested_forecast_per_hour, 2) }} 次
+              </dd>
+            </div>
+            <div>
+              <dt>N−1 主用商户停供</dt>
+              <dd v-if="strategy.outage_coverage">
+                可接管 {{ numberText(strategy.outage_coverage.covered_suppliers) }} /
+                {{ numberText(strategy.outage_coverage.primary_suppliers) }} 个场景， 常态上限下可承接预测全负载
+                {{ numberText(strategy.outage_coverage.full_demand_normal_cap) }} /
+                {{ numberText(strategy.outage_coverage.primary_suppliers) }}。 最差可承接
+                {{ numberText(strategy.outage_coverage.worst_usable_forecast_per_hour, 2) }} 次/小时。
+              </dd>
+              <dd v-else>尚无停供场景统计</dd>
+            </div>
+          </dl>
+          <p v-if="strategy.continuity_reasons?.length">
+            {{ strategy.continuity_reasons.map((reason) => label(reason)).join(' · ') }}
+          </p>
+        </aside>
         <div v-if="estimates.length" class="table-scroll">
           <table aria-label="预计采购分配">
             <thead>
@@ -133,7 +173,10 @@ function setDesired(desired: boolean) {
                 </td>
                 <td>
                   <strong>{{ fraction(row.share) }}</strong>
-                  <small class="share-track"><i :style="{ width: fraction(row.share) }" /></small>
+                  <small class="share-track"
+                    ><i
+                      :style="{ width: fraction(row.share), backgroundColor: sellerColor(row.supplier_id) }"
+                  /></small>
                 </td>
                 <td>{{ usd(row.cost_per_attempt) }}</td>
                 <td>{{ fraction(row.input_token_read_fraction) }}</td>
@@ -247,6 +290,31 @@ function setDesired(desired: boolean) {
   </div>
 </template>
 <style scoped>
+.plan-risk {
+  padding: 0.8rem 1rem;
+  margin: 0.7rem 0 1rem;
+  border: 1px solid #dfce9f;
+  background: #fffaf0;
+  border-radius: 9px;
+  color: #59421c;
+}
+.plan-risk dl {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem 2rem;
+  margin: 0.5rem 0;
+}
+.plan-risk dt {
+  font-weight: 600;
+  font-size: 0.82rem;
+}
+.plan-risk dd,
+.plan-risk p {
+  margin: 0.15rem 0 0;
+  font-size: 0.85rem;
+  line-height: 1.5;
+}
+
 .plan-workbench {
   margin: 0 0 1.1rem;
 }

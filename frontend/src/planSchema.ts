@@ -7,6 +7,8 @@ const text = z.string().nullish()
 const id = z.number().int().positive()
 const fieldMap = z.record(z.string(), z.unknown())
 const share = z.number().finite().min(0).max(1)
+const count = z.number().int().nonnegative().nullish()
+const load = z.number().finite().nonnegative().nullish()
 const identity = z.object({ supplier_id: id, channel_id: id, listing_id: id })
 const binding = identity
   .extend({
@@ -23,6 +25,20 @@ const plan = z
     feasible: z.boolean().nullable(),
     accounts: z.array(binding),
     revision: text,
+    continuity_state: text,
+    continuity_reasons: z.array(z.string()).nullish(),
+    normal_merchant_cap: share.nullish(),
+    merchant_cap: share.nullish(),
+    requested_forecast_per_hour: load,
+    usable_forecast_per_hour: load,
+    outage_coverage: z
+      .object({
+        primary_suppliers: count,
+        covered_suppliers: count,
+        full_demand_normal_cap: count,
+        worst_usable_forecast_per_hour: load,
+      })
+      .nullish(),
   })
   .passthrough()
 const summary = z.object({

@@ -71,7 +71,8 @@ def register(page, base, model):
     assert result.value.status == 201, (model, result.value.status)
     assert "protocol" not in result.value.request.post_data_json
     saved = result.value.json()
-    assert saved["model"]["model"] == model and saved["model"]["protocol"] == MODELS[model]
+    identity = (saved["model"]["model"], saved["model"]["protocol"])
+    assert identity == (model, MODELS[model]), (identity, (model, MODELS[model]))
     assert saved["model"].get("mode") != "watch_only"
     assert saved["allocation"]["status"] == "queued"
     assert saved["allocation"]["exposure"]["desired"] is False
@@ -280,6 +281,20 @@ def exercise(browser, base):
     assert closed["exposure"]["desired"] is False and closed["exposure"]["effective"] is False
     expect(page.get_by_text("未开放", exact=True).first).to_be_visible()
 
+    archived = "nova-messages.3"
+    page.goto(base + "/#settings")
+    page.get_by_role("table", name="模型登记表").get_by_role("button", name="归档模型 " + archived, exact=True).click()
+    dialog = page.get_by_role("dialog", name="归档模型")
+    expect(dialog).to_contain_text(archived)
+    with page.expect_response(lambda r: r.url == base + CATALOG + "/" + archived and r.request.method == "DELETE") as removed:
+        dialog.get_by_role("button", name="确认归档").click()
+    assert removed.value.ok, removed.value.status
+    directory = api(page, base, "GET", CATALOG)
+    assert {row["model"] for row in directory["models"]} == set(MODELS) - {archived}
+    assert [row["model"] for row in directory["archived_models"]] == [archived]
+    paused = read_until(page, base, archived, lambda a: a["status"] == "paused")
+    assert paused["last_success"]["id"] == runs[archived]["id"] and paused["next_run_at"] is None
+
     # Persisted cookies work across tabs; logging one principal out never revokes the other's session.
     second = owner.new_page()
     second.goto(base + "/#model/" + model + "/overview")
@@ -294,7 +309,7 @@ def exercise(browser, base):
     stats = fixture("stats")
     assert not stats["writes"] and not stats["inference"] and not stats["credentials"], stats
     assert not stats["gateway_writes"], stats
-    assert all(stats["gateway_reads"].get("/api/v1/admin/" + part) for part in ("groups", "channels")), stats
+    assert not stats["gateway_reads"], "the worker recorded that this publication failed before any native mutation"
     assert not browser_errors, browser_errors
     print(json.dumps({"models": runs, "after_market_change": repriced_shares, "after_native_receipts": next_shares,
                       "verified_receipts": observed["verified_receipts"], "publication_failure": publication["exposure"]["reason"],

@@ -1,10 +1,10 @@
 x-workspace-image: &workspace-image ${WORKSPACE_IMAGE:-a6-dispatch-workspace:local}
 x-binding: &binding
   A6_BOOTSTRAP_NATIVE_BINDING: ${A6_BOOTSTRAP_NATIVE_BINDING:-0}
-  A6_ACTIVE_MODEL: ${A6_ACTIVE_MODEL:-example-model}
-  A6_ACTIVE_VENDOR: ${A6_ACTIVE_VENDOR:-other}
-  A6_GROUP_ID: ${A6_GROUP_ID:-1}
-  A6_CHANNEL_ID: ${A6_CHANNEL_ID:-1}
+  A6_ACTIVE_MODEL:
+  A6_ACTIVE_VENDOR:
+  A6_GROUP_ID:
+  A6_CHANNEL_ID:
   A6_API_ORIGIN: ${A6_API_ORIGIN:-https://api.a6api.vip}
   A6_MARKET_ORIGIN: ${A6_MARKET_ORIGIN:-${A6_API_ORIGIN:-https://a6api.vip}}
   A6_INFERENCE_BASE_URL: ${A6_INFERENCE_BASE_URL:-${A6_API_ORIGIN:-https://api.a6api.vip}/v1}
@@ -15,6 +15,7 @@ x-binding: &binding
 
 x-service: &service
   image: *workspace-image
+  restart: unless-stopped
   pull_policy: never
   init: true
   read_only: true
@@ -44,6 +45,7 @@ services:
       - controller_state:/run/workspace/state
 
   db:
+    restart: unless-stopped
     image: postgres:15@sha256:868b5ee219026c0f34c99d696d4494ccb3705cf1a18bed1e0b9de64d9c011ccd
     environment:
       POSTGRES_DB: a6workspace

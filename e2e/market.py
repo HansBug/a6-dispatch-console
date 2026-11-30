@@ -17,6 +17,7 @@ MODELS = {
     "Orbit-Chat.2": "chat",
     "nova-messages.3": "messages",
 }
+LISTING_COUNTS = {model: 7 if protocol == "chat" else 6 for model, protocol in MODELS.items()}
 SEARCH = "/api/marketplace/public/channels/search"
 
 
@@ -44,6 +45,11 @@ def offers(model, protocol, after, stamp):
             "last_success_at": stamp - 10,
             "b24": [{"t": end - k * 7200, "k": 1999, "s": 2000} for k in range(6, 0, -1)],
         })
+    if protocol == "chat":
+        # The same model advertises Responses on a seed slot only. All tradable channels speak Chat.
+        rows.insert(0, {**rows[0], "supplier_id": 201, "supplier_name": "Fixture seed",
+                        "channel_id": model_index * 1000 + 201, "listing_id": model_index * 10000 + 201,
+                        "test_endpoint": "responses", "listing_availability": 0, "is_seed": True})
     return rows
 
 
@@ -117,9 +123,11 @@ class Handler(JsonAPI):
             elif path == "/api/pricing":
                 data = [{"model_name": m, "supported_endpoint_types": [p]} for m, p in MODELS.items()]
             elif path == "/api/marketplace/hot-models":
-                data = {"items": [{"model_name": m, "listing_count": 6} for m in MODELS]}
+                data = {"items": [{"model_name": m, "listing_count": n} for m, n in LISTING_COUNTS.items()]}
             elif path.startswith("/api/marketplace/platform-models/") and path.endswith("/price-range"):
-                data = {"platform_model": path.split("/")[-2], "pricing_currency": "USD", "listing_count": 6}
+                model = path.split("/")[-2]
+                data = {"platform_model": model, "pricing_currency": "USD",
+                        "listing_count": LISTING_COUNTS.get(model, 0)}
             else:
                 return self.reply({"success": False}, 404)
             return self.reply({"success": True, "data": data})
@@ -128,7 +136,7 @@ class Handler(JsonAPI):
 
 
 class EmptyGateway(JsonAPI):
-    """Native readback after cancellation can independently confirm that the catalog has no route."""
+    """Count native admin access independently of anonymous marketplace traffic."""
 
     def dispatch(self):
         path = urlsplit(self.path).path
@@ -136,11 +144,11 @@ class EmptyGateway(JsonAPI):
             if self.command != "GET":
                 self.server.market.gateway_writes.append([self.command, path])
                 return self.reply({"code": 405}, 405)
+            self.server.market.gateway_reads[path] += 1
             if self.headers.get("x-api-key") != "fixture-native-readback":
                 return self.reply({"code": 401}, 401)
             if path not in ("/api/v1/admin/groups", "/api/v1/admin/channels"):
                 return self.reply({"code": 404}, 404)
-            self.server.market.gateway_reads[path] += 1
             return self.reply({"code": 0, "data": {"items": [], "total": 0}})
 
     do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = dispatch
