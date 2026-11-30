@@ -186,7 +186,7 @@ def exercise_cooldown(probe, fixture):
     attempts = fixture.issuance_attempts.get(new_sid, [])
     refusals = fixture.issuance_refusals.get(new_sid, [])
     check(
-        len(attempts) == 1 and bool(attempts[0]),
+        fixture.invalid_token_batches == 0 and len(attempts) == 1 and bool(attempts[0]),
         "replaying during issuer cooldown did not submit another token creation",
     )
     check(refusals == [429], "the A6 issuer explicitly refused the pending buyer transaction")

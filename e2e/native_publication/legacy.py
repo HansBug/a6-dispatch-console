@@ -3,7 +3,7 @@
 import os
 from pathlib import Path
 
-from buyer_http import PRICES, TERMS
+from buyer_http import BATCH_TOKEN_FIELDS, PRICES, TERMS
 from catalog import LEGACY, credential
 from gateway import check
 
@@ -27,7 +27,7 @@ def migrate(probe, fixture, scope):
         tid = client.call(
             "POST",
             a6_provision.BATCH,
-            body={"tokens": [{k: v for k, v in item.items() if k != "supplier_id"}]},
+            body={"tokens": [{k: v for k, v in item.items() if k in BATCH_TOKEN_FIELDS}]},
             extra_headers={"Idempotency-Key": "legacy-fixture-" + str(sid)},
         )[0]["id"]
         client.call(

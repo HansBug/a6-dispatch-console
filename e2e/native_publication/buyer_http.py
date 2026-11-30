@@ -8,6 +8,17 @@ from urllib.parse import parse_qs, urlsplit
 
 from catalog import credential
 
+BATCH_TOKEN_FIELDS = {
+    "name",
+    "remain_quota",
+    "unlimited_quota",
+    "expired_time",
+    "model_limits_enabled",
+    "model_limits",
+    "allow_ips",
+    "group",
+    "cross_group_retry",
+}
 PRICES = {
     "input_price_micros": 95000,
     "output_price_micros": 600000,
@@ -26,6 +37,10 @@ class IssuanceCooldown(Exception):
     """A new buyer key is temporarily unavailable for this supplier."""
 
 
+class InvalidTokenBatch(Exception):
+    """The batch contains fields outside A6's public token creation contract."""
+
+
 class BuyerFixture:
     def __init__(self, products, access):
         self.access = access
@@ -34,6 +49,10 @@ class BuyerFixture:
         self.issuance_barriers = {}
         self.issuance_attempts = {}
         self.issuance_refusals = {}
+        self.invalid_token_batches = 0
+        self.token_readbacks = set()
+        self.pin_readbacks = set()
+        self.route_readbacks = set()
         self.supplier_by_token = {}
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), self.handler())
         self.origin = f"http://127.0.0.1:{self.server.server_port}"
@@ -71,6 +90,9 @@ class BuyerFixture:
                 except IssuanceCooldown as exc:
                     code, data = 429, {"success": False, "code": "fixture_issuance_cooldown"}
                     owner.issuance_refusals.setdefault(exc.args[0], []).append(code)
+                except InvalidTokenBatch:
+                    code, data = 400, {"success": False, "code": "token_batch_invalid"}
+                    owner.invalid_token_batches += 1
                 except (AssertionError, ValueError, KeyError, IndexError):
                     code, data = (
                         400,
@@ -119,7 +141,13 @@ class BuyerFixture:
             return {"total": len(rows), "items": rows}
         if method == "POST" and path == "/api/token/batch-create":
             key = headers["Idempotency-Key"]
-            (item,) = body["tokens"]
+            items = body.get("tokens")
+            if not isinstance(items, list) or any(
+                not isinstance(item, dict) or not item.keys() <= BATCH_TOKEN_FIELDS
+                for item in items
+            ):
+                raise InvalidTokenBatch
+            (item,) = items
             sid = int(item["name"].rsplit("-s", 1)[1])
             self.issuance_attempts.setdefault(sid, []).append(key)
             if key not in self.receipts:
@@ -132,7 +160,6 @@ class BuyerFixture:
                     and item["expired_time"] == -1
                     and not item["cross_group_retry"]
                 )
-                assert item["routing_allow_fallback"] is False
                 if sid in self.issuance_barriers:
                     submitted, release = self.issuance_barriers[sid]
                     submitted.set()
@@ -147,6 +174,7 @@ class BuyerFixture:
                     "used_quota": 0,
                     "status": 1,
                     "created_time": int(time.time()),
+                    "routing_allow_fallback": True,
                 }
                 self.supplier_by_token[tid] = sid
                 self.receipts[key] = tid
@@ -161,8 +189,11 @@ class BuyerFixture:
         if method == "GET" and path.startswith("/api/token/"):
             tid = int(path.split("/")[3])
             if not path.endswith("/routes"):
+                self.token_readbacks.add(tid)
                 return self.tokens[tid]
             pin = self.pins[tid]
+            assert query["model"] == pin["model_name"]
+            self.route_readbacks.add(tid)
             return [
                 {
                     "model_name": pin["model_name"],
@@ -177,7 +208,10 @@ class BuyerFixture:
         if method == "GET" and path == "/api/subscriptions":
             return {"total": 0, "items": []}
         if method == "GET" and path == "/api/marketplace/pins":
-            pin = self.pins.get(int(query["token_id"]))
+            tid = int(query["token_id"])
+            pin = self.pins.get(tid)
+            if pin:
+                self.pin_readbacks.add(tid)
             return [pin] if pin else []
         if method == "POST" and path == "/api/marketplace/pin":
             tid = body["token_id"]

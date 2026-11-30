@@ -235,3 +235,48 @@ def test_real_publisher_entry_checkpoints_in_a_separate_database_transaction(wor
     finished=worker._reconcile(job)
     with workspace_db.sessions.begin() as db:
         assert service.complete_publication(db,job,finished)
+
+
+def test_migration_preserves_an_existing_applied_plan_and_signed_in_session():
+    from sqlalchemy import text
+    from app.db import upgrade_database
+    from app.tests.pg import database
+
+    with database() as pg:
+        with pg.engine.begin() as conn:
+            upgrade_database(conn, "0004_exposure_recovery")
+            conn.execute(text("""INSERT INTO ws_models(model,display_name,protocol,vendor,revision)
+                                 VALUES ('old-model','Old','messages','other',2)"""))
+            user = conn.scalar(text("""INSERT INTO ws_users(username,password_hash,role)
+                                       VALUES ('operations','test-hash','operator') RETURNING id"""))
+            conn.execute(text("""INSERT INTO ws_sessions(token_hash,user_id,expires_at)
+                                 VALUES (decode(repeat('ab',32),'hex'),:user,now()+ interval '1 hour')"""),
+                         {"user": user})
+            attempt = conn.scalar(text("""INSERT INTO ws_procurement_attempts
+                                          (model,catalog_revision,status,calculated_at,plan,evidence)
+                                          VALUES ('old-model',2,'ready',now(),jsonb_build_object('schema',1),'{}')
+                                          RETURNING id"""))
+            conn.execute(text("""INSERT INTO ws_procurement_state(model,catalog_revision,status,latest_id,last_success_id)
+                                 VALUES ('old-model',2,'ready',:plan,:plan)"""), {"plan": attempt})
+            conn.execute(text("""INSERT INTO ws_model_exposures
+                                 (model,desired,effective,status,native_status,checked_at,applied_plan_id,
+                                  applied_revision,version,opening_attempted,group_id,channel_id)
+                                 VALUES ('old-model',true,true,'on','open',now(),:plan,'fed0f00d00000001',7,true,4,8)"""),
+                         {"plan": attempt})
+
+        def snapshot(conn):
+            tables = ("ws_users", "ws_sessions", "ws_models", "ws_procurement_state", "ws_procurement_attempts",
+                      "ws_model_exposures")
+            return {table: dict(conn.execute(text(f"SELECT * FROM {table}")).mappings().one()) for table in tables}
+
+        with pg.engine.begin() as conn:
+            before = snapshot(conn)
+        pg.upgrade()
+        pg.upgrade()
+        with pg.engine.begin() as conn:
+            assert conn.scalar(text("SELECT version_num FROM alembic_version")) == "0005_exposure_enrollment"
+            after = snapshot(conn)
+        assert after["ws_model_exposures"].pop("enrollment") == []
+        for column in ("gate_enabled", "enrollment_plan_id", "checkpoint_token"):
+            assert after["ws_model_exposures"].pop(column) is None
+        assert before == after

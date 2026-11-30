@@ -83,6 +83,10 @@ class OperatingPool(TestCase):
         )
         detail = result["evidence"]["analysis"]
         self.assertEqual(detail["executable"]["scope"], "bound_pool")
+        for allocation in (detail["market_target"], detail["executable"]):
+            self.assertEqual(
+                (allocation["asof"], allocation["expires_at"]), (plan["asof"], plan["expires_at"])
+            )
         self.assertEqual(detail["executable"]["eligible_domains"], 4)
         self.assertEqual(detail["market_target"]["eligible_domains"], 7)
         self.assertEqual({r["supplier_id"] for r in detail["market_target"]["accounts"]}, {1, 2, 3, 4})

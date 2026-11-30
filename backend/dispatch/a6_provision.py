@@ -14,13 +14,66 @@ import tempfile
 import time
 from pathlib import Path
 
-from dispatch.a6_bind import API, Blocked, load_targets, obj, positive_id, read_json
+from dispatch.a6_bind import API, APIError, Blocked, load_targets, obj, positive_id, read_json
 
 BATCH = "/api/token/batch-create"
 REVEAL = "/api/token/batch/keys"
 RECEIPT_WINDOW = (
     24 * 3600
 )  # Documented default. An uncertain retry always needs an explicit flag.
+
+BATCH_FIELDS = {
+    "name", "remain_quota", "unlimited_quota", "expired_time", "model_limits_enabled", "model_limits",
+    "allow_ips", "group", "cross_group_retry",
+}
+
+
+def submit_batch(api, items, state, key, save):
+    """Resume the same request parameters and key. A confirmed invalid legacy request can be corrected."""
+    # supplier_id and the desired pin fallback setting are local purchase policy, outside the batch wire schema.
+    if any(set(item) - BATCH_FIELDS - {"supplier_id", "routing_allow_fallback"} for item in items):
+        raise Blocked("unknown buyer token field")
+    first = state.get("attempted_at")
+    if first is None:
+        state.update(batch_format=2, attempted_at=int(time.time()))
+        first = state["attempted_at"]
+        save()
+    version = state.get("batch_format", 1)
+    if type(version) is not int or version not in (1, 2):
+        raise Blocked("unknown buyer batch format")
+    legacy = version == 1 and any("routing_allow_fallback" in item for item in items)
+    previous = {"tokens": [{k: v for k, v in item.items() if k != "supplier_id"} for item in items]}
+    approved = {"tokens": [{k: v for k, v in item.items() if k in BATCH_FIELDS} for item in items]}
+    fingerprint = hashlib.sha256(json.dumps(previous, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    correction = state.get("corrected_batch")
+    at = correction["attempted_at"] if correction else first
+    if type(at) is not int or not 0 <= time.time() - at < RECEIPT_WINDOW:
+        raise Blocked("A6 issuance receipt expired; reconcile the exact token name")
+    rejection = state.get("batch_rejection")
+    if correction or rejection:
+        if not (legacy and rejection and rejection.get("key") == key and rejection.get("body_sha256") == fingerprint
+                and rejection.get("http_status") == 400 and rejection.get("code") == "token_batch_invalid"):
+            raise Blocked("corrected batch lacks the exact original rejection")
+        if correction and (not isinstance(correction.get("key"), str) or correction["key"] == key
+                           or not re.fullmatch(r"[0-9a-f]{48}", correction["key"])):
+            raise Blocked("invalid corrected batch identity")
+        if correction is None:
+            if search_names(api, items):
+                raise Blocked("exact token name appeared after the rejected batch; recheck ownership")
+            correction = {"key": secrets.token_hex(24), "attempted_at": int(time.time())}
+            state["corrected_batch"] = correction
+            save()
+    body = previous if legacy and not correction else approved
+    request_key = correction["key"] if correction else key
+    try:
+        return api.call("POST", BATCH, body=body, extra_headers={"Idempotency-Key": request_key})
+    except APIError as exc:
+        # An unknown outcome or an expired receipt never permits a new idempotency key.
+        if legacy and not correction and exc.http_status == 400 and exc.code == "token_batch_invalid":
+            state["batch_rejection"] = {"key": key, "body_sha256": fingerprint, "http_status": 400, "phase": "token_issue",
+                                        "code": exc.code, "observed_at": int(time.time())}
+            save()
+        raise
 
 
 def items_for(plan, namespace, quota, expiry, suppliers=None, *, pay_as_used=False):
@@ -256,11 +309,6 @@ def provision(api, owner, items, args):
                 "attempted_at": None,
             }
             store_private(state_file, state)
-        body = {
-            "tokens": [
-                {k: v for k, v in item.items() if k != "supplier_id"} for item in items
-            ]
-        }
         if "ids" not in state:
             found = search_names(api, items)
             if args.recover_map:
@@ -288,14 +336,9 @@ def provision(api, owner, items, args):
                         raise Blocked(
                             "previous POST is uncertain; reconcile names and receipt; explicit same-key retry is allowed only inside the default 24h receipt window"
                         )
-                else:
-                    state["attempted_at"] = int(time.time())
-                    store_private(state_file, state, replace=True)
-                receipt = api.call(
-                    "POST",
-                    BATCH,
-                    body=body,
-                    extra_headers={"Idempotency-Key": state["idempotency_key"]},
+                receipt = submit_batch(
+                    api, items, state, state["idempotency_key"],
+                    lambda: store_private(state_file, state, replace=True),
                 )
                 if (
                     not isinstance(receipt, list)

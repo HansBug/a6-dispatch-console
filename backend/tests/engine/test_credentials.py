@@ -7,6 +7,12 @@ from dispatch import a6_bind as bind
 from dispatch import a6_provision as provision
 
 
+BATCH_TOKEN_FIELDS = {
+    "name", "remain_quota", "unlimited_quota", "expired_time", "model_limits_enabled",
+    "model_limits", "allow_ips", "group", "cross_group_retry",
+}
+
+
 class BuyerMarket:
     """A buyer account with its own restricted tokens, public quotes and current pins."""
 
@@ -30,10 +36,14 @@ class BuyerMarket:
             data = {"total": len(matches), "items": matches}
         elif (method, path) == ("POST", "/api/token/batch-create"):
             self.batches.append((headers["Idempotency-Key"], body))
+            if any(not spec.keys() <= BATCH_TOKEN_FIELDS for spec in body["tokens"]):
+                return 400, {"success": False, "code": "token_batch_invalid"}
             data = []
             for spec in body["tokens"]:
                 token_id = 401 + len(self.tokens)
-                self.tokens[token_id] = {**spec, "id": token_id, "status": 1, "used_quota": 0}
+                self.tokens[token_id] = {
+                    **spec, "id": token_id, "status": 1, "used_quota": 0, "routing_allow_fallback": True,
+                }
                 self.keys[token_id] = f"fixture-inference-{token_id}"
                 data.append({"id": token_id, "key": self.keys[token_id]})
             if self.lose_receipt:
@@ -124,12 +134,12 @@ def test_token_creation_reads_back_model_limits_and_replays_existing_receipt(
     assert prepare(tmp_path, *limits, "--apply") == 0
     assert len(market.batches) == 1 and market.batches[0][0]
     for token in market.batches[0][1]["tokens"]:
+        assert set(token) <= BATCH_TOKEN_FIELDS
         assert token["model_limits"] == "example-engine-model" and token["model_limits_enabled"]
         assert token["cross_group_retry"] is False
         assert token["unlimited_quota"] is (payment == "shared_wallet")
         assert token["remain_quota"] == (1250 if payment == "finite" else 0)
-        if payment == "shared_wallet":
-            assert token["routing_allow_fallback"] is False
+    assert all(row["routing_allow_fallback"] is True for row in market.tokens.values())
     folder = tmp_path / "private"
     assert folder.stat().st_mode & 0o777 == 0o700
     for path in folder.iterdir():

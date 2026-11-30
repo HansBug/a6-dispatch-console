@@ -228,6 +228,8 @@ def allocation_summary(plan):
     fields = (
         "model",
         "protocol",
+        "asof",
+        "expires_at",
         "revision",
         "feasible",
         "reason",

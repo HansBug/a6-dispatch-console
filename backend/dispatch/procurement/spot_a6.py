@@ -494,22 +494,10 @@ def issue_token(api, owner, tx, save):
         found = provision.search_names(api, [item])
         if found:
             require(tx.get("attempted_at") is not None, "dedicated token name already exists")
+            require(not tx.get("batch_rejection") or tx.get("corrected_batch"), "unexpected token after rejected batch")
             tid = found[str(sid)]
         else:
-            if tx.get("attempted_at") is None:
-                tx["attempted_at"] = int(time.time())
-                save()
-            require(
-                0 <= time.time() - tx["attempted_at"] < provision.RECEIPT_WINDOW,
-                "A6 issuance receipt expired; reconcile the exact token name",
-            )
-            payload = {k: v for k, v in item.items() if k != "supplier_id"}
-            receipt = api.call(
-                "POST",
-                provision.BATCH,
-                body={"tokens": [payload]},
-                extra_headers={"Idempotency-Key": tx["id"]},
-            )
+            receipt = provision.submit_batch(api, [item], tx, tx["id"], save)
             require(
                 isinstance(receipt, list)
                 and len(receipt) == 1
@@ -524,7 +512,7 @@ def issue_token(api, owner, tx, save):
         token["status"] == 1
         and token["unlimited_quota"] is True
         and type(tx.get("attempted_at")) is int
-        and tx["attempted_at"] - 3 <= token.get("created_time", 0) <= time.time() + 3,
+        and (tx.get("corrected_batch") or tx)["attempted_at"] - 3 <= token.get("created_time", 0) <= time.time() + 3,
         "key_profile_mismatch",
     )
     if tx.get("token_id") is None:

@@ -139,10 +139,26 @@ def exercise(probe, fixture):
         len(fixture.tokens) == len(fixture.pins) == len(fixture.receipts) == 6,
         "unique pinned buyer keys",
     )
+    token_ids = set(fixture.tokens)
+    exact_pins = {
+        tid for tid, pin in fixture.pins.items()
+        if pin["fallback_to_smart_routing"] is False and pin["fallback_effective"] is False
+    }
+    check(
+        fixture.invalid_token_batches == 0
+        and all(token["routing_allow_fallback"] is True for token in fixture.tokens.values())
+        and token_ids == fixture.token_readbacks == exact_pins
+        and token_ids == fixture.pin_readbacks == fixture.route_readbacks,
+        "every new token kept its A6 default and had its model pin and single-supplier route verified",
+    )
     probe.results["buyer_registrations"] = {
         "issued": len(fixture.tokens),
         "pins": len(fixture.pins),
         "models": len(products),
+        "invalid_batch_requests": fixture.invalid_token_batches,
+        "token_default_fallback": True,
+        "model_pins_with_fallback_disabled": len(exact_pins),
+        "verified_single_supplier_routes": len(fixture.route_readbacks),
     }
     probe.results["existing_responses_handoff"] = migrate(probe, fixture, legacy)
     probe.scopes[LEGACY] = legacy

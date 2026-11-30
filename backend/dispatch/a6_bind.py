@@ -56,6 +56,14 @@ class APIError(Blocked):
     def __init__(self, message, http_status=None):
         super().__init__(message)
         self.http_status = http_status
+        # Keep only platform-defined diagnostics in durable buyer transaction records.
+        tag = re.search(r"\(([a-z][a-z0-9_]{0,75})\)$", message)
+        self.code = tag.group(1) if tag and tag.group(1) in {
+            "token_batch_invalid", "token_batch_item_invalid", "token_management_key_conflict",
+            "token_limit_reached", "token_batch_unconfirmed", "token_batch_write_failed",
+            "token_script_receipt_unavailable", "access_token_rate_limit_reached",
+            "marketplace_pin_changed", "token_quota_exhausted",
+        } else None
 
 
 def positive_id(x):

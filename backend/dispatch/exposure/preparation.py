@@ -70,10 +70,9 @@ def remember(worker, tx, *, proof=None, error=None):
         }
         if isinstance(error, bind.APIError):
             # The HTTP client discards raw response bodies and keeps only validated API codes.
-            safe_code = re.search(r"\(([a-z][a-z0-9_]{0,75})\)$", str(error))
             checks[name]["provider"] = {
                 "http_status": error.http_status,
-                "code": safe_code.group(1) if safe_code else None,
+                "code": error.code,
                 "phase": phase(error),
             }
     worker.save()
@@ -224,7 +223,13 @@ def attempt(worker, row, item, quote, recheck):
     except FAILURES as exc:
         code = reason(exc)
         if code == "provider_unavailable" and tx and tx.get("attempted_at") and not tx.get("token_id"):
-            code = "issuance_unconfirmed"
+            rejected = (getattr(exc, "http_status", None), getattr(exc, "code", None)) in {
+                (400, "token_batch_invalid"),
+                (400, "token_batch_item_invalid"),
+                (409, "token_limit_reached"),
+                (503, "token_batch_write_failed"),
+            }
+            code = "issuance_rejected" if rejected else "issuance_unconfirmed"
         count = min(4, item.get("failures", 0) + 1)
         item.update(
             state="pending",

@@ -103,6 +103,7 @@ def pending_orders(worker, private, incumbents):
             "attempted_at": source.get("attempted_at"),
             "token_id": tid,
             "inherited": True,
+            **{k: source[k] for k in ("batch_format", "batch_rejection", "corrected_batch") if k in source},
         }
         identity = buyer.identity(candidate)
         require(identity not in orders, "ownership_conflict")
@@ -241,6 +242,13 @@ def adopt(worker):
     for identity, tx in orders.items():
         prior = worker.record["bindings"].get(identity)
         require(not prior or prior.get("id") == tx["id"], "ownership_conflict")
+        if prior:
+            # A deployment may hand an older pending journal back to this owner. Never discard the
+            # definitive rejection or a subsequent corrected idempotency key already submitted here.
+            for field in ("batch_format", "batch_rejection", "corrected_batch"):
+                if field in prior:
+                    require(field not in tx or prior[field] == tx[field], "ownership_conflict")
+                    tx[field] = prior[field]
         worker.record["bindings"][identity] = tx
     if not claim.exists():
         worker.record.update(

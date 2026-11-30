@@ -100,7 +100,10 @@ class ExposureTests(unittest.TestCase):
         client = a6_bind.API("1", "test")
         response = io.BytesIO(b'{"success":false,"code":"token_batch_unconfirmed","message":"private text"}')
         response.status = 200
-        with patch.object(client.opener, "open", return_value=response), self.assertRaises(a6_bind.APIError) as caught:
+        with (
+            patch.object(client.opener, "open", return_value=response),
+            self.assertRaises(a6_bind.APIError) as caught,
+        ):
             client.call("POST", "/api/token/batch-create", body={"tokens": []})
         self.assertEqual(caught.exception.http_status, 200)
         self.assertEqual(preparation.phase(caught.exception), "token_issue")
@@ -249,7 +252,9 @@ class ExposureTests(unittest.TestCase):
             if path == a6_provision.BATCH and body["tokens"][0]["name"].endswith("-s3"):
                 self.assertEqual(checkpoints, ["executable"] * (len(attempts) + 1))
                 attempts.append(extra_headers["Idempotency-Key"])
-                raise a6_bind.APIError("POST /api/token/batch-create HTTP 429 (issuance_refused)", 429)
+                raise a6_bind.APIError(
+                    "POST /api/token/batch-create HTTP 429 (access_token_rate_limit_reached)", 429
+                )
             return real(method, path, query, body, extra_headers)
 
         with (
@@ -290,8 +295,10 @@ class ExposureTests(unittest.TestCase):
         private = json.loads(worker.path.read_text())
         self.assertEqual(private["binding_checks"]["3:30:300"]["provider"]["http_status"], 429)
         self.assertEqual(private["binding_checks"]["3:30:300"]["provider"]["phase"], "token_issue")
-        self.assertEqual(private["binding_checks"]["3:30:300"]["provider"]["code"], "issuance_refused")
-        self.assertNotIn("issuance_refused", json.dumps(scope))
+        self.assertEqual(
+            private["binding_checks"]["3:30:300"]["provider"]["code"], "access_token_rate_limit_reached"
+        )
+        self.assertNotIn("access_token_rate_limit_reached", json.dumps(scope))
         repaired = worker.run(True, "executable", plan)
         self.assertIsNone(repaired["reason"])
         self.assertEqual([r["state"] for r in repaired["enrollment"]], ["ready", "ready"])
