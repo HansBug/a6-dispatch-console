@@ -1,35 +1,50 @@
 x-workspace-image: &workspace-image ${WORKSPACE_IMAGE:-a6-dispatch-workspace:local}
-
 x-binding: &binding
+  A6_BOOTSTRAP_NATIVE_BINDING: ${A6_BOOTSTRAP_NATIVE_BINDING:-0}
   A6_ACTIVE_MODEL: ${A6_ACTIVE_MODEL:-example-model}
   A6_ACTIVE_VENDOR: ${A6_ACTIVE_VENDOR:-other}
   A6_GROUP_ID: ${A6_GROUP_ID:-1}
   A6_CHANNEL_ID: ${A6_CHANNEL_ID:-1}
-  A6_API_ORIGIN: ${A6_API_ORIGIN:-https://api.example.invalid}
-  A6_INFERENCE_BASE_URL: ${A6_INFERENCE_BASE_URL:-${A6_API_ORIGIN:-https://api.example.invalid}/v1}
+  A6_API_ORIGIN: ${A6_API_ORIGIN:-https://api.a6api.vip}
+  A6_MARKET_ORIGIN: ${A6_MARKET_ORIGIN:-${A6_API_ORIGIN:-https://a6api.vip}}
+  A6_INFERENCE_BASE_URL: ${A6_INFERENCE_BASE_URL:-${A6_API_ORIGIN:-https://api.a6api.vip}/v1}
   A6_READ_BROKER_PORT: ${A6_READ_BROKER_PORT:-8002}
-  A6_MARKET_ORIGIN: ${A6_MARKET_ORIGIN:-${A6_API_ORIGIN:-https://api.example.invalid}}
   SUB2API_CONSOLE_URL: ${SUB2API_CONSOLE_URL:-}
   SUB2API_RUNTIME_IMAGE: ${SUB2API_RUNTIME_IMAGE:-}
-  WORKSPACE_OBSERVER_TOKEN_FILE: /run/workspace/observer/token
   WORKSPACE_CONFIG_PATH: /run/workspace/config/models.json
+
+x-service: &service
+  image: *workspace-image
+  pull_policy: never
+  init: true
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: ['no-new-privileges:true']
 
 services:
   init:
     image: *workspace-image
     build:
       context: .
-      dockerfile: live/workspace_ops/Workspace.Dockerfile
+      dockerfile: deploy/Dockerfile
+      target: workspace
     user: '0:0'
-    command: [python, -m, live.workspace_ops.initialize]
+    command: [python, -m, initialize_workspace]
     network_mode: none
+    environment:
+      WORKSPACE_BOOTSTRAP_PASSWORD_FILE: ${WORKSPACE_BOOTSTRAP_PASSWORD_FILE:+/run/secrets/bootstrap_password}
+    secrets: [bootstrap_password]
     volumes:
       - db_secret:/run/workspace/db
       - api_secrets:/run/workspace/api
+      - collector_secret:/run/workspace/collector
       - observer_secret:/run/workspace/observer
       - config:/run/workspace/config
+      - controller_state:/run/workspace/state
+
   db:
-    image: postgres:15
+    image: postgres:15@sha256:868b5ee219026c0f34c99d696d4494ccb3705cf1a18bed1e0b9de64d9c011ccd
     environment:
       POSTGRES_DB: a6workspace
       POSTGRES_USER: a6workspace
@@ -43,15 +58,10 @@ services:
       test: [CMD, pg_isready, -U, a6workspace, -d, a6workspace]
       interval: 3s
       timeout: 3s
-      retries: 15
+      retries: 20
+
   api:
-    image: *workspace-image
-    pull_policy: never
-    init: true
-    read_only: true
-    tmpfs: [/tmp]
-    cap_drop: [ALL]
-    security_opt: ['no-new-privileges:true']
+    <<: *service
     ports: ['127.0.0.1:${WORKSPACE_PORT:-8000}:8000']
     environment:
       <<: *binding
@@ -60,6 +70,7 @@ services:
       WORKSPACE_DATABASE_URL_FILE: /run/workspace/api/db.dsn
       WORKSPACE_ADMIN_PASSWORD_FILE: /run/workspace/api/admin.password
       WORKSPACE_DASHBOARD_URL: http://127.0.0.1:8001
+      WORKSPACE_OBSERVER_TOKEN_FILE: /run/workspace/observer/token
     volumes:
       - api_secrets:/run/workspace/api:ro
       - observer_secret:/run/workspace/observer:ro
@@ -67,20 +78,18 @@ services:
     depends_on:
       db: {condition: service_healthy}
     healthcheck:
-      test: [CMD, python, -c, "import os, urllib.request; origin=os.environ['WORKSPACE_PUBLIC_ORIGINS'].split(',')[0]; req=urllib.request.Request('http://127.0.0.1:8000/readyz',headers={'Host':origin.split('//')[1]}); urllib.request.urlopen(req,timeout=3).close()"]
+      test: [CMD, python, -c, "import os, urllib.request; from urllib.parse import urlsplit; origin=os.environ['WORKSPACE_PUBLIC_ORIGINS'].split(',')[0]; req=urllib.request.Request('http://127.0.0.1:8000/readyz',headers={'Host':urlsplit(origin).netloc}); urllib.request.urlopen(req,timeout=3).close()"]
       interval: 5s
       timeout: 4s
-      retries: 15
+      retries: 20
+
   observer:
-    image: *workspace-image
-    pull_policy: never
-    init: true
-    read_only: true
-    cap_drop: [ALL]
-    security_opt: ['no-new-privileges:true']
+    <<: *service
     network_mode: service:api
-    environment: *binding
-    command: [python, -m, live.dashboard.server, --state, /var/lib/a6/state]
+    environment:
+      <<: *binding
+      WORKSPACE_OBSERVER_TOKEN_FILE: /run/workspace/observer/token
+    command: [python, -m, dispatch.observer.server, --state, /var/lib/a6/state]
     volumes:
       - observer_secret:/run/workspace/observer:ro
       - config:/run/workspace/config:ro
@@ -89,10 +98,54 @@ services:
       test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/healthz',timeout=3).close()"]
       interval: 5s
       timeout: 4s
-      retries: 12
+      retries: 15
+
+  collector:
+    <<: *service
+    network_mode: service:api
+    depends_on:
+      api: {condition: service_healthy, restart: true}
+    environment:
+      <<: *binding
+      WORKSPACE_DATABASE_URL_FILE: /run/workspace/collector/db.dsn
+      A6_CONTROLLER_STATE_DIR: /var/lib/a6/state
+      A6_PLAN_TIMEOUT_SECONDS: ${A6_PLAN_TIMEOUT_SECONDS:-120}
+      A6_EXPOSURE_TIMEOUT_SECONDS: ${A6_EXPOSURE_TIMEOUT_SECONDS:-180}
+    command: [python, -m, app.procurement_api.worker]
+    volumes:
+      - collector_secret:/run/workspace/collector:ro
+      - config:/run/workspace/config:ro
+      - ${A6_CONTROLLER_STATE:-controller_state}:/var/lib/a6/state:ro
+    healthcheck:
+      test: [CMD, python, -m, app.procurement_api.worker, --check]
+      interval: 25s
+      timeout: 10s
+      start_period: 20s
+      retries: 5
+
+  portfolio:
+    <<: *service
+    network_mode: service:api
+    depends_on:
+      api: {condition: service_healthy, restart: true}
+    environment: *binding
+    command: [python, -m, dispatch.portfolio.worker, --registry, /run/workspace/config/models.json, --state, /var/lib/a6/state/portfolio, watch]
+    volumes:
+      - config:/run/workspace/config:ro
+      - controller_state:/var/lib/a6/state
+    healthcheck:
+      test: [CMD, python, -c, "import json; from pathlib import Path; ack=json.loads(Path('/var/lib/a6/state/portfolio/registry-ack.json').read_bytes()); registry=json.loads(Path('/run/workspace/config/models.json').read_bytes()); assert ack['revision'] == registry['revision']"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+
+secrets:
+  bootstrap_password:
+    file: ${WORKSPACE_BOOTSTRAP_PASSWORD_FILE:-/dev/null}
 
 volumes:
   api_secrets: {}
+  collector_secret: {}
   config: {}
   controller_state: {}
   database: {}

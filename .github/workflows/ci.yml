@@ -1,0 +1,170 @@
+name: CI
+
+on: [push, pull_request]
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  UV_VERSION: '0.13.10'
+
+jobs:
+  backend:
+    name: Backend / Python ${{ matrix.python }} / PostgreSQL 15
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12', '3.13']
+    defaults:
+      run:
+        working-directory: backend
+    services:
+      postgres:
+        image: postgres:15@sha256:868b5ee219026c0f34c99d696d4494ccb3705cf1a18bed1e0b9de64d9c011ccd
+        env:
+          POSTGRES_DB: a6workspace
+          POSTGRES_USER: a6workspace
+          POSTGRES_PASSWORD: local-fixture
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd 'pg_isready -U a6workspace -d a6workspace'
+          --health-interval 3s --health-timeout 3s --health-retries 20
+    env:
+      A6_CATALOG_TEST_DSN: postgresql://a6workspace:local-fixture@127.0.0.1:5432/a6workspace
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      A6_HIGHS_THREADS: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install the locked environment
+        run: |
+          python -m pip install --disable-pip-version-check "uv==$UV_VERSION"
+          uv sync --locked --python "$(command -v python)"
+      - name: Lint, build the source distribution and wheel
+        run: |
+          uv run --locked ruff check app dispatch alembic tests
+          cmp ../LICENSE LICENSE
+          uv build --no-build-isolation
+      - name: Connect to the disposable database
+        run: |
+          umask 077
+          printf '%s\n' "$A6_CATALOG_TEST_DSN" > "$RUNNER_TEMP/workspace.dsn"
+          echo "WORKSPACE_TEST_DSN_FILE=$RUNNER_TEMP/workspace.dsn" >> "$GITHUB_ENV"
+          uv run --locked python - <<'PY'
+          import os, psycopg
+          with psycopg.connect(os.environ['A6_CATALOG_TEST_DSN']) as connection:
+              assert connection.execute('select current_database()').fetchone() == ('a6workspace',)
+          PY
+      - name: Run all tests with statement and branch coverage
+        run: |
+          uv run --locked pytest --cov --cov-config=pyproject.toml \
+            --cov-report=term:skip-covered --cov-report=xml:coverage/coverage.xml \
+            --cov-report=html:coverage/html --junitxml=coverage/junit.xml
+      - name: Check database tests and critical-path coverage
+        run: |
+          uv run --locked python - <<'PY'
+          import xml.etree.ElementTree as ET
+          skipped = [node for node in ET.parse('coverage/junit.xml').iter('skipped')
+                     if 'postgres' in (node.get('message', '') + (node.text or '')).lower()]
+          assert not skipped, 'PostgreSQL tests must execute in CI'
+          PY
+          uv run --locked coverage report --include='app/procurement_api/*' --fail-under=85
+          uv run --locked coverage report --include='dispatch/exposure/*' --fail-under=90
+          uv run --locked coverage report --include='dispatch/model_planning.py,dispatch/portfolio/allocation.py,dispatch/portfolio/policy.py,dispatch/optimize.py,dispatch/adaptive_allocation.py' --fail-under=85
+          uv run --locked coverage report --include='app/security.py,app/http_boundary.py,app/dependencies.py,app/routers/sessions.py,app/routers/users.py' --fail-under=88
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: backend-coverage-${{ matrix.python }}
+          path: backend/coverage/
+          if-no-files-found: error
+          retention-days: 14
+
+  frontend:
+    name: Vue / TypeScript / Chromium
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run test:coverage
+      - name: Type-check and build the production dashboard
+        run: npm run build
+      - name: Run the three protocol flows in Chromium
+        run: |
+          npx playwright install --with-deps chromium
+          npm run test:e2e
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: frontend-coverage
+          path: frontend/coverage/
+          if-no-files-found: error
+          retention-days: 14
+
+  compose:
+    name: Compose / fresh install / browser integration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      COMPOSE_PROJECT_NAME: a6-ci
+      WORKSPACE_IMAGE: a6-dispatch-workspace:ci
+      A6_CONTROLLER_IMAGE: a6-dispatch-controller:ci
+      A6_API_ORIGIN: http://127.0.0.1:1
+      A6_MARKET_ORIGIN: http://127.0.0.1:1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Build the runtime and check the operator overlays
+        run: |
+          docker compose config --quiet
+          docker compose build init
+          export A6_APP_ROOT="$RUNNER_TEMP/controller" A6_BROKER_NATIVE_ORIGIN=http://127.0.0.1:8090
+          export A6_EXPOSURE_CREDENTIALS_FILE="$RUNNER_TEMP/operator.env"
+          docker compose -f compose.yaml -f deploy/observer.compose.yaml -f deploy/exposure.compose.yaml config --quiet
+          docker compose -f compose.yaml -f deploy/observer.compose.yaml build reader
+          docker run --rm --network none "$A6_CONTROLLER_IMAGE" python -m dispatch.monitor.runner --help
+          docker run --rm --network none "$A6_CONTROLLER_IMAGE" python -m dispatch.sampling --help
+      - name: Start an empty workspace and verify its migration and catalog
+        run: |
+          docker compose up -d --no-build --wait --wait-timeout 150
+          docker compose exec -T api alembic current --check-heads
+          docker compose exec -T collector python -m app.procurement_api.worker --check
+          docker compose exec -T api cat /run/workspace/api/admin.password | python .github/scripts/smoke.py
+      - name: Install the integration browser
+        run: |
+          python -m pip install -r e2e/requirements.txt
+          python -m playwright install --with-deps chromium
+      - name: Exercise the signed-in workbench using loopback marketplace fixtures
+        env:
+          E2E_SKIP_BUILD: '1'
+        run: bash e2e/run.sh
+      - name: Show service diagnostics on failure
+        if: failure()
+        run: docker compose logs --no-color --tail 100
+      - name: Remove disposable services and data
+        if: always()
+        run: docker compose down --volumes --remove-orphans

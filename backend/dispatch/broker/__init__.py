@@ -1,0 +1,1 @@
+"""Authenticated native read projections."""

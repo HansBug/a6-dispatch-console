@@ -1,0 +1,39 @@
+{
+  "name": "a6-native-operations-console",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "build": "npm run typecheck && vite build",
+    "test": "vitest run",
+    "typecheck": "vue-tsc --noEmit",
+    "test:coverage": "vitest run --coverage",
+    "test:e2e": "playwright test"
+  },
+  "dependencies": {
+    "@element-plus/icons-vue": "^2.3.2",
+    "@lucide/vue": "^1.84.0",
+    "@primeuix/themes": "^2.0.3",
+    "@tanstack/vue-query": "^5.108.4",
+    "echarts": "^6.0.0",
+    "element-plus": "^2.11.0",
+    "katex": "^0.19.1",
+    "primevue": "^4.5.5",
+    "vue": "^3.5.18",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.65.1",
+    "@types/katex": "^0.16.7",
+    "@vitejs/plugin-vue": "^6.0.1",
+    "@vitest/coverage-v8": "^4.1.12",
+    "@vue/test-utils": "2.4.11",
+    "jsdom": "^27.4.0",
+    "typescript": "~5.9.3",
+    "vite": "^7.2.2",
+    "vitest": "^4.1.12",
+    "vue-tsc": "^3.1.0"
+  },
+  "license": "Apache-2.0"
+}

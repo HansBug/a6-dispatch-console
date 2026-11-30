@@ -1,0 +1,70 @@
+[build-system]
+requires = ["hatchling==1.33.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "a6-dispatch-console"
+version = "1.0.0"
+description = "PostgreSQL-backed workspace and procurement controllers for the A6 model marketplace"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "alembic>=1.20.1,<2",
+    "fastapi==0.162.5",
+    "httpx==0.28.1",
+    "numpy==2.2.6",
+    "psycopg[binary]>=3.3.9,<4",
+    "pydantic>=2.14,<3",
+    "requests>=2.34.2,<3",
+    "scipy==1.15.3",
+    "sqlalchemy>=2.0.58,<2.1",
+    "uvicorn==0.54.0",
+]
+
+[project.urls]
+Repository = "https://github.com/HansBug/a6-dispatch-console"
+Issues = "https://github.com/HansBug/a6-dispatch-console/issues"
+
+[dependency-groups]
+dev = [
+    "hatchling==1.33.0",
+    "pytest>=9.2,<10",
+    "pytest-cov>=7.1,<8",
+    "ruff>=0.17.6,<0.18",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["app", "dispatch"]
+exclude = ["**/tests/**", "**/test_*.py"]
+
+[tool.hatch.build.targets.wheel.force-include]
+alembic = "app/_alembic"
+
+[tool.hatch.build.targets.sdist]
+include = ["/app", "/dispatch", "/alembic", "/alembic.ini", "/tests", "/uv.lock"]
+
+[tool.pytest.ini_options]
+addopts = "--strict-config --strict-markers -ra"
+testpaths = ["app", "dispatch", "tests"]
+
+[tool.coverage.run]
+branch = true
+source_dirs = ["app", "dispatch", "alembic"]
+relative_files = true
+patch = ["subprocess"]
+omit = ["*/test_*.py", "*/tests/*"]
+
+[tool.coverage.report]
+include_namespace_packages = true
+show_missing = true
+precision = 2
+skip_covered = true
+fail_under = 75
+
+[tool.ruff]
+target-version = "py312"
+line-length = 110
+
+[tool.ruff.lint]
+select = ["E9", "F63", "F7", "F82"]

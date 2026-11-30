@@ -5,10 +5,15 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 .coverage
+.coverage.*
 coverage/
+coverage.xml
+htmlcov/
+*.egg-info/
 node_modules/
 dist/
-live/dashboard/site/
+playwright-report/
+test-results/
 *.tsbuildinfo
 .env
 .env.*

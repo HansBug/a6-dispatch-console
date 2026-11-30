@@ -1,0 +1,203 @@
+// @vitest-environment jsdom
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
+import { mount } from '@vue/test-utils'
+import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query'
+import PrimeVue from 'primevue/config'
+import App from '../src/App.vue'
+import { sessionReady, signedIn } from '../src/control'
+import { allocation, modelRow, off, stamp } from './fixtures/allocation'
+
+const id = 'sample-model'
+const other = 'another-model'
+const plan = allocation(id)
+const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status })
+let snapshot: Record<string, unknown>, second: Record<string, unknown>
+let updates: object[]
+let allocationFailure = false
+let emptyDirectory = false
+let observerMissing = false
+let detailReads = 0
+let colors: Record<string,unknown>
+let wrapper: ReturnType<typeof mount> | undefined
+let client: QueryClient
+function open(model = id) {
+  window.location.hash = 'model/' + model + '/overview'
+  wrapper = mount(App, { global: {plugins: [[PrimeVue, {unstyled: true}], [VueQueryPlugin, {queryClient: client}]]} })
+  return wrapper
+}
+async function readText(value: string) {
+  await vi.waitFor(() => expect(wrapper!.text()).toContain(value), { timeout: 3000 })
+}
+
+beforeEach(() => {
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  sessionReady.value = true
+  signedIn.value = { id: 7, username: 'operator', active: true, role: 'operator' }
+  snapshot = allocation(id)
+  second = allocation(other, 'messages')
+  updates = []
+  allocationFailure = false
+  emptyDirectory = false
+  observerMissing = false
+  detailReads = 0
+  colors = {revision:1,neutral:'#8899aa',vendors:[],merchants:[{supplier_id:17,color:'#876543',selected:true}]}
+  window.scrollTo = () => {}
+  vi.stubGlobal('fetch', async (path: string, init?: RequestInit) => {
+    if (path === '/api/workspace/models') return json({revision: 1, models: emptyDirectory ? [] : [{...modelRow(id),exposure:snapshot.exposure}, {...modelRow(other,'messages'),exposure:second.exposure}], vendors: []})
+    if (path === '/api/workspace/merchant-colors') return json(colors)
+    if (path === '/api/workspace/models/' + id + '/exposure' && init?.method === 'PUT') {
+      const body = JSON.parse(String(init.body))
+      updates.push(body)
+      if (body.expected_version !== 2 || body.desired !== true) return json({error: {code: 'revision_conflict'}}, 409)
+      snapshot = {...snapshot, exposure: {...off, status:'pending', desired:true, version:3}}
+      return json({exposure: snapshot.exposure})
+    }
+    if (path === '/api/workspace/models/' + id + '/allocation') return allocationFailure ? json({}, 503) : json(snapshot)
+    if (path === '/api/workspace/models/' + other + '/allocation') return json(second)
+    if (observerMissing && path.startsWith('/api/models?')) return json({models:[],hours:24})
+    if (path.startsWith('/api/model?')) {
+      detailReads++
+      if (observerMissing) return json({},404)
+    }
+    return json({}, 503) // The authenticated workbench must operate while the observer is unavailable.
+  })
+})
+afterEach(() => {
+  wrapper?.unmount()
+  wrapper = undefined
+  client.clear()
+  vi.unstubAllGlobals()
+  signedIn.value = null
+})
+describe('authenticated model workbench', () => {
+  test('shows merchant shares, source time, measured cost and cache evidence before observer catches up', async () => {
+    open()
+    await readText('75%')
+    const table = wrapper!.get('table[aria-label="预计采购分配"]')
+    const first = table.get('tbody tr')
+    expect(first.text()).toContain('南方商户')
+    for (const value of ['S17', '75%', '$0.005', '22%', '40%', '30%', '20%', '10%']) expect(first.text()).toContain(value)
+    expect(wrapper!.text()).toContain('2026/01/02 12:30:00')
+    expect(wrapper!.text()).toContain('8 笔')
+    expect(first.get('[data-supplier-id="17"]').attributes('style')).toContain('rgb(135, 101, 67)')
+  })
+  test('writes the versioned desire for one model and waits for confirmed effective state', async () => {
+    open()
+    await readText('未开放')
+    const switcher = wrapper!.get('[role="switch"][aria-label="向 Sub2API 开放"]')
+    await switcher.trigger('click')
+    await readText('发布中')
+    expect(updates).toEqual([{ desired: true, expected_version: 2 }])
+    expect(wrapper!.text()).not.toContain('已生效')
+    expect(switcher.attributes('aria-checked')).toBe('true')
+    snapshot = {...snapshot, exposure: {...off, status: 'on', desired:true, effective:true, version:3, applied_plan_id:21, group_id:8, channel_id:9}}
+    await wrapper!.get('button[aria-label="立即刷新"]').trigger('click')
+    await readText('已生效')
+    window.location.hash = 'model/' + other + '/overview'
+    window.dispatchEvent(new Event('hashchange'))
+    await readText('未开放')
+    expect(wrapper!.get('[role="switch"][aria-label="向 Sub2API 开放"]').attributes('aria-checked')).toBe('false')
+  })
+  test('keeps failed closing desire and last confirmed open state distinct for a viewer', async () => {
+    signedIn.value = {...signedIn.value!, role:'viewer'}
+    snapshot = {...snapshot, exposure: {...off, desired:false, effective:true, status:'error', reason:'native_write_failed'}}
+    open()
+    await readText('发布失败')
+    expect(wrapper!.text()).toContain('最近回读')
+    expect(wrapper!.text()).toContain('已开放')
+    expect(wrapper!.get('[role="switch"][aria-label="向 Sub2API 开放"]').attributes('disabled')).toBeDefined()
+    expect(wrapper!.find('a[href="#models/new"]').exists()).toBe(false)
+  })
+  test('takes a queued first calculation through read failure and retry without inventing shares', async () => {
+    allocationFailure = true
+    snapshot = {...snapshot, status:'queued', latest:null, last_success:null, history:[]}
+    open()
+    await readText('采购方案读取失败')
+    expect(wrapper!.find('table[aria-label="预计采购分配"]').exists()).toBe(false)
+    allocationFailure = false
+    await wrapper!.get('button[aria-label="立即刷新"]').trigger('click')
+    await readText('等待计算')
+    snapshot = plan
+    await wrapper!.get('button[aria-label="立即刷新"]').trigger('click')
+    await readText('75%')
+  })
+  test('labels previous shares as historical after the latest calculation becomes infeasible', async () => {
+    snapshot = {...snapshot, status:'infeasible', latest:{id:22,status:'infeasible',calculated_at:stamp,reason:'no_supply',plan:null,evidence:null}}
+    open()
+    await readText('当前无可行方案')
+    expect(wrapper!.text()).toContain('上次可行方案')
+    expect(wrapper!.text()).toContain('75%')
+  })
+  test('uses each catalog readback for card status before native metrics are available', async () => {
+    snapshot = {...snapshot, exposure:{...off,desired:true,effective:true,status:'on',applied_plan_id:21}}
+    open()
+    window.location.hash = 'portfolio'
+    window.dispatchEvent(new Event('hashchange'))
+    await readText('已生效')
+    const cards = wrapper!.findAll('.pool-card')
+    expect(cards.find(card => card.text().includes(id))?.text()).toContain('已生效')
+    expect(cards.find(card => card.text().includes(other))?.text()).toContain('未开放')
+  })
+  test('keeps real metered-only requests visible even when the outcome stream is empty', async () => {
+    const latest = allocation(id).latest
+    latest.evidence.analysis.telemetry = {sample_requests:0,meter_only_requests:5,failed_requests:0,verified_receipts:0,last_sample_at:stamp,source:'native_and_market'}
+    snapshot = {...snapshot, latest}
+    open()
+    await readText('仅计量 5 笔')
+    expect(wrapper!.get('[aria-label="近期实测证据"]').text()).toContain('5 笔')
+    expect(wrapper!.text()).not.toContain('有 0 笔真实请求')
+  })
+  test('explains exact-protocol quote absence and keeps a paused model closed', async () => {
+    snapshot = {...snapshot,status:'paused',latest:{id:22,status:'infeasible',calculated_at:stamp,reason:'no_exact_model_protocol_listings',plan:null,evidence:{}},last_success:null}
+    open()
+    await readText('没有匹配此型号和协议的挂牌')
+    expect(wrapper!.get('[role="switch"][aria-label="向 Sub2API 开放"]').attributes('disabled')).toBeDefined()
+    expect(updates).toEqual([])
+  })
+  test('withholds both effective publication and data belonging to other model IDs', async () => {
+    const different = allocation(other)
+    snapshot = {...snapshot, latest: different.latest}
+    open()
+    await readText('采购方案读取失败')
+    expect(wrapper!.find('table[aria-label="预计采购分配"]').exists()).toBe(false)
+    snapshot = {...plan, exposure: {...off,status:'on',desired:true,effective:null,checked_at:null}}
+    await wrapper!.get('button[aria-label="立即刷新"]').trigger('click')
+    await readText('等待回读')
+    expect(wrapper!.text()).not.toContain('已生效')
+  })
+
+  test('the empty catalog gives an operator a first-model entry even when the observer fails', async () => {
+    emptyDirectory = true
+    open()
+    window.location.hash = 'portfolio'
+    window.dispatchEvent(new Event('hashchange'))
+    await readText('还没有登记模型')
+    expect(wrapper!.get('.honest-empty a').attributes('href')).toBe('#models/new')
+    expect(wrapper!.find('.pool-card').exists()).toBe(false)
+  })
+  test('a delayed older version cannot reverse a recently saved publication intent', async () => {
+    open()
+    await readText('未开放')
+    await wrapper!.get('[role="switch"][aria-label="向 Sub2API 开放"]').trigger('click')
+    await readText('发布中')
+    snapshot = {...snapshot, exposure:off}
+    await wrapper!.get('button[aria-label="立即刷新"]').trigger('click')
+    await new Promise(resolve => setTimeout(resolve,50))
+    expect(wrapper!.get('[role="switch"][aria-label="向 Sub2API 开放"]').attributes('aria-checked')).toBe('true')
+    expect(wrapper!.text()).toContain('发布中')
+  })
+
+  test('a new registered model receives its server-assigned color when the automatic first plan arrives', async () => {
+    observerMissing=true
+    colors = {revision:10, neutral:'#8899aa', vendors:[], merchants:[]}
+    snapshot = {...snapshot, status:'queued',latest:null,last_success:null,history:[]}
+    open()
+    await readText('等待计算')
+    colors = {revision:11, neutral:'#8899aa', vendors:[], merchants:[{supplier_id:17,color:'#654321',selected:true}]}
+    snapshot = plan
+    await readText('75%')
+    await vi.waitFor(() => expect(wrapper!.get('table[aria-label="预计采购分配"] [data-supplier-id="17"]').attributes('style')).toContain('rgb(101, 67, 33)'))
+    expect(detailReads).toBe(0)
+  })
+
+})

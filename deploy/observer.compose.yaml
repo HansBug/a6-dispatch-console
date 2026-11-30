@@ -1,0 +1,132 @@
+# Run with docker compose -f compose.yaml -f deploy/observer.compose.yaml ...
+x-controller-image: &controller-image ${A6_CONTROLLER_IMAGE:-a6-dispatch-controller:local}
+x-controller: &controller
+  image: *controller-image
+  pull_policy: never
+  init: true
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: ['no-new-privileges:true']
+  restart: unless-stopped
+  network_mode: service:api
+
+x-portfolio-book: &portfolio-book
+  type: bind
+  source: ${A6_APP_ROOT}/private/portfolio.json
+  target: /etc/dispatch/portfolio.json
+  read_only: true
+  bind: {create_host_path: false}
+
+x-allocation-policy: &allocation-policy
+  type: bind
+  source: ${A6_APP_ROOT}/private/policy.json
+  target: /etc/dispatch/policy.json
+  read_only: true
+  bind: {create_host_path: false}
+
+x-selector-preferences: &selector-preferences
+  type: bind
+  source: ${A6_APP_ROOT}/private/portfolio-preferences.json
+  target: /etc/dispatch/portfolio-preferences.json
+  read_only: true
+  bind: {create_host_path: false}
+
+services:
+  reader:
+    <<: *controller
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile
+      target: controller
+    environment:
+      A6_APP_ROOT: /runtime
+      A6_ACTIVE_MODEL: ${A6_ACTIVE_MODEL:-example-model}
+      A6_GROUP_ID: ${A6_GROUP_ID:-1}
+      A6_CHANNEL_ID: ${A6_CHANNEL_ID:-1}
+      A6_READ_BROKER_PORT: ${A6_READ_BROKER_PORT:-8002}
+      SUB2API_ADMIN_URL: ${A6_BROKER_NATIVE_ORIGIN:?provide the native admin origin reachable from the reader}
+    command: [python, -m, dispatch.broker.read_broker]
+    volumes:
+      - type: bind
+        source: ${A6_APP_ROOT:?provide the configured controller root}/state
+        target: /runtime/state
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${A6_APP_ROOT}/private/sub2-read.env
+        target: /runtime/private/sub2-read.env
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${A6_APP_ROOT}/private/sub2.env
+        target: /runtime/private/sub2.env
+        read_only: true
+        bind: {create_host_path: false}
+    healthcheck:
+      test: [CMD, python, -m, dispatch.broker.read_broker, --probe]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  observer:
+    command: [python, -m, dispatch.observer.server, --state, /var/lib/a6/state, --broker-key-file, /run/a6-reader/sub2-read.env]
+    volumes:
+      - type: bind
+        source: ${A6_APP_ROOT}/state
+        target: /var/lib/a6/state
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${A6_APP_ROOT}/private/sub2-read.env
+        target: /run/a6-reader/sub2-read.env
+        read_only: true
+        bind: {create_host_path: false}
+
+  collector:
+    environment:
+      A6_MODEL_PLANNING_CONFIG: /etc/dispatch/portfolio.json
+    volumes:
+      - *portfolio-book
+      - *allocation-policy
+      - *selector-preferences
+      - type: bind
+        source: ${A6_APP_ROOT}/state
+        target: /var/lib/a6/state
+        read_only: true
+        bind: {create_host_path: false}
+
+  portfolio:
+    command: [python, -m, dispatch.portfolio.worker, --config, /etc/dispatch/portfolio.json, --registry, /run/workspace/config/models.json, --state, /var/lib/a6/state/portfolio, watch]
+    volumes:
+      - type: bind
+        source: ${A6_APP_ROOT}/state/portfolio
+        target: /var/lib/a6/state/portfolio
+        bind: {create_host_path: false}
+      - *portfolio-book
+      - *allocation-policy
+      - *selector-preferences
+
+  sampler:
+    <<: *controller
+    profiles: [sampling]
+    depends_on:
+      api: {condition: service_healthy, restart: true}
+    environment:
+      SUB2API_ADMIN_URL: ${A6_SAMPLING_NATIVE_ORIGIN:-${A6_BROKER_NATIVE_ORIGIN}}
+      A6_ACTIVE_MODEL: ${A6_ACTIVE_MODEL:-example-model}
+      A6_GROUP_ID: ${A6_GROUP_ID:-1}
+      A6_CHANNEL_ID: ${A6_CHANNEL_ID:-1}
+      A6_API_ORIGIN: ${A6_API_ORIGIN:-https://api.a6api.vip}
+      A6_SAMPLING_CREDENTIALS_FILE: /run/a6-reader/credentials.env
+    command: [python, -m, dispatch.sampling, watch, --state, /var/lib/a6/state]
+    volumes:
+      - type: bind
+        source: ${A6_APP_ROOT}/state
+        target: /var/lib/a6/state
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${A6_SAMPLING_CREDENTIALS_FILE:-${A6_APP_ROOT}/private/sampling.env}
+        target: /run/a6-reader/credentials.env
+        read_only: true
+        bind: {create_host_path: false}

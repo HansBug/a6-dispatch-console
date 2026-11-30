@@ -1,0 +1,22 @@
+# Enable operator-requested publication by adding this file after observer.compose.yaml.
+services:
+  collector:
+    environment:
+      SUB2API_ADMIN_URL: ${A6_BROKER_NATIVE_ORIGIN:?set the native admin origin}
+      A6_EXPOSURE_CREDENTIALS_FILE: /run/a6-exposure/credentials.env
+      A6_EXPOSURE_PRIVATE_DIR: /run/a6-private/exposure
+      A6_EXPOSURE_STATE_DIR: /var/lib/a6/state/procurement-scopes
+    volumes:
+      - type: bind
+        source: ${A6_EXPOSURE_CREDENTIALS_FILE:?provide the owner-only publisher credentials file}
+        target: /run/a6-exposure/credentials.env
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${A6_APP_ROOT:?provide the configured controller root}/private/exposure
+        target: /run/a6-private/exposure
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${A6_APP_ROOT}/state/procurement-scopes
+        target: /var/lib/a6/state/procurement-scopes
+        bind: {create_host_path: false}

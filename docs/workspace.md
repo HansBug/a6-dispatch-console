@@ -1,71 +1,19 @@
-# Run the operator workspace
+# 运行与维护工作台
 
-From the repository root, use Docker Engine with Docker Compose v2. Compose builds the Vue dashboard and runs PostgreSQL 15, the FastAPI session service and the read-only dashboard observer. The public checkout starts with one example model and an empty controller state. Market, routing and spend values appear when their corresponding observations are available.
+工作台通过 FastAPI 提供登录和业务 API，PostgreSQL 保存账号、会话、模型目录和采购状态。前端在同一浏览器源内加载 Vue。实例管理员可以配置受信任的浏览器源和初始用户名。数据库凭据、管理员初始密码和内部观察令牌各自保存在部署本地。
 
-```sh
-docker compose build init
-docker compose up -d --wait
-docker compose exec -T api cat /run/workspace/api/admin.password
-```
+## 登录与模型管理
 
-Open <http://127.0.0.1:8000/> and sign in as `workspace-owner` with the generated password. The last command displays the initial password to the operator who runs it. After changing it in **我的账号**, use the updated password. Select **用户管理** to create a viewer or operator with a separate login. Docker named volumes retain the database, model registry, palette and generated credentials across `docker compose down` and subsequent starts.
+首次启动的命令和入口见[项目首页](../README.md)。要为内网调试指定熟悉的账号和口令，可在第一次 `docker compose up` 前设置 `WORKSPACE_BOOTSTRAP_USERNAME` 和 `WORKSPACE_BOOTSTRAP_PASSWORD_FILE`。后者指向只含口令的一行本机文件，接受 12 至 128 个字符。已有数据库沿用原管理员和密码。在同一实例保留原 PostgreSQL 数据和身份配置，升级后可验证原浏览器会话。退出会在数据库中使该会话失效。
 
-To use a different host port, export `WORKSPACE_PORT` before running Compose. To choose the first administrator name, set `WORKSPACE_BOOTSTRAP_USERNAME` before initializing the database. A username must start with a lowercase letter and contain 3 to 48 lowercase letters, digits, underscores, dots or hyphens.
+业务页面、静态应用、模型目录和数据 API 要求有效登录。只读用户可查看行情和分配结果。修改模型与开放状态的请求由后端检查角色、来源和 CSRF 凭据。内部采样服务使用自己的凭据。
 
-## Connect a controller
+模型目录保留原模型名的大小写、厂商、协议、采集频率和计划历史。添加成功与首轮任务在同一事务中提交。页面会在计算完成后自动显示份额。行情不可用时仍可查看上次成功方案的时间和本次原因。工作台 API 的 `GET /api/workspace/models/{model}/allocation` 返回最近结果、最近成功结果、历史和原生开放状态。发布意图使用模型自己的版本号，两个管理员同时操作时，后提交者可以刷新后再决定。[原生接入](controller.md)
 
-Set these variables in the shell that starts Compose. Only the public workspace port is published, on loopback. The observer shares the API's network namespace and listens on `127.0.0.1:8001`.
+## 数据库升级
 
-| Variable | Purpose |
-| --- | --- |
-| `A6_ACTIVE_MODEL`, `A6_GROUP_ID`, `A6_CHANNEL_ID` | Native Responses model and numeric Sub2API binding. Defaults are `example-model`, `1` and `1`. Set these before the first database initialization. |
-| `A6_ACTIVE_VENDOR` | `openai`, `anthropic` or `other`. Defaults to `other`. |
-| `A6_CONTROLLER_STATE` | Absolute path to this controller's state directory. Compose mounts it read-only into the observer. Readers use the inventory, policy, status, portfolio snapshots and accounting journals written by the controller. |
-| `A6_API_ORIGIN`, `A6_MARKET_ORIGIN` | Public provider and marketplace origins. The latter defaults to the former. Configure the real endpoints for source links and on-demand public listing verification. |
-| `SUB2API_CONSOLE_URL` | Operator-facing native console origin for links to groups, channels, accounts and usage. |
-| `SUB2API_RUNTIME_IMAGE` | Expected native image tag when comparing a continuous-mode capacity report with the current deployment. |
+数据库模型在 [backend/app](../backend/app)，迁移在 [backend/alembic](../backend/alembic)。在已有数据库升级前保留可恢复的备份，并用该版本的迁移先验证其副本。验收时至少核对旧账号可登录、模型和商户颜色保留、旧原生 group/channel/account 及对应下游密钥保持有效，以及后台任务能够读回实际计划。
 
-The SQL migrations initialize a fresh, dedicated `a6workspace` database. The database keeps the primary model and native group/channel binding acquired at initialization. On restart, the API checks that these settings still match. Use a separate Compose project for a different primary binding. Catalog edits and archived watch models are tracked with optimistic revisions and an audit trail. The API writes `models.json` and `colors.json` into the shared config volume. A portfolio collector can mount that volume read-only and use `models.json` as its registry.
+## 开发与测试
 
-The optional [controller integration](../live/stack/observer.compose.yaml) runs the restricted read broker alongside the observer. With a manually managed deployment, place both in the same loopback network namespace. Pass `--broker-key-file /run/secrets/native-read` and `--admin-url http://127.0.0.1:8002` to `python -m live.dashboard.server` in addition to `--state /var/lib/a6/state`. The operator-supplied file contains the broker's scoped `SUB2API_ADMIN_KEY=…` line. With the default Compose command, the observer reads only local files. The workspace and observer have a separate service token for their internal read requests.
-
-## Local development
-
-The UI uses Node 24 and npm. Its production entry point runs `vue-tsc` and Vite, and writes the generated bundle to `live/dashboard/site/`.
-
-```sh
-cd live/dashboard/web
-npm ci
-npm test
-npm run build
-```
-
-For hot reload, run the Compose API on port 8000 and include the Vite origin before starting it. From the repository root, run the following in one shell, then visit <http://127.0.0.1:5173/>.
-
-```sh
-export WORKSPACE_PUBLIC_ORIGINS=http://127.0.0.1:8000,http://127.0.0.1:5173
-docker compose up -d --wait
-cd live/dashboard/web
-npm run dev
-```
-
-The API checks the browser's Origin on writes and requires a current CSRF token for authenticated changes. The session cookie is HttpOnly and SameSite=Strict. PostgreSQL tracks expiry, login rate limits and revoked sessions. Both observer queries and compiled UI assets require a signed-in workspace session at the public API.
-
-## Integration tests
-
-The HTTP suite expects an empty `a6workspace` database. Use a new, dedicated Compose project for these commands. Dashboard tests generate their model bindings, telemetry and receipts in temporary directories. Catalog and palette tests use disposable PostgreSQL schemas.
-
-```sh
-docker compose build init
-docker compose -p a6-workspace-tests up -d --wait db
-docker compose -p a6-workspace-tests run --rm --no-deps --entrypoint sh api -c '
-  export WORKSPACE_TEST_DSN_FILE="$WORKSPACE_DATABASE_URL_FILE"
-  export A6_CATALOG_TEST_DSN="$(cat "$WORKSPACE_DATABASE_URL_FILE")"
-  python -m unittest -v live.workspace_api.test_catalog live.workspace_api.test_palette \
-    live.workspace_api.test_http live.dashboard.test_dashboard
-'
-```
-
-`docker compose -p a6-workspace-tests down -v` removes that disposable project's containers and volumes after the suite. Start with a new test database on subsequent runs.
-
-`live/dashboard/web/tests/signin_browser.py` exercises the built dashboard in Chromium. With a running local workspace, pass its loopback URL, a private file containing the current password and optionally `--username`, `--model` or `--chrome`. This test requires Python Playwright with Chromium installed. It checks protected assets, the model and ledger pages, and session revocation across two browser tabs.
+在[贡献指南](../CONTRIBUTING.md)中查阅依赖安装、后端测试、前端构建和覆盖率流程。开发和 CI 用模拟行情及合成账单检验新增、求解、开放和关闭，不需要真实供应商余额。端到端验收使用真实 PostgreSQL 和浏览器。

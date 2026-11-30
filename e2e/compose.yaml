@@ -1,0 +1,19 @@
+services:
+  collector:
+    environment:
+      SUB2API_ADMIN_URL: http://127.0.0.1:8040
+      SUB2API_ADMIN_KEY: fixture-native-readback
+  e2e-market:
+    image: ${WORKSPACE_IMAGE:-a6-dispatch-workspace:local}
+    pull_policy: never
+    read_only: true
+    network_mode: service:api
+    cap_drop: [ALL]
+    volumes:
+      - ./e2e/market.py:/fixture/market.py:ro
+    command: [python, /fixture/market.py, serve]
+    healthcheck:
+      test: [CMD, python, /fixture/market.py, stats]
+      interval: 2s
+      timeout: 3s
+      retries: 20
