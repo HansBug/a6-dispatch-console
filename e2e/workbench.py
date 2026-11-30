@@ -229,6 +229,7 @@ def exercise(browser, base):
     seed_native_receipts(model, listing, repriced["latest"]["plan"]["revision"])
     changed = recalculate(page, base, model, repriced["latest"]["id"])
     next_shares = shares(changed, model)
+    assert next_shares.get(chosen, 0) < repriced_shares[chosen], (chosen, repriced_shares, next_shares)
     observed = changed["latest"]["evidence"]["analysis"]["telemetry"]
     assert (observed["sample_requests"], observed["verified_receipts"]) == (25, 25), observed
     recalibrated = next(row for row in changed["latest"]["evidence"]["market"]["listings"]

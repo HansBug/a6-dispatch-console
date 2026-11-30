@@ -67,6 +67,13 @@ def auth_event(event):
     )
 
 
+def bound_token(account, inventory, token_map):
+    # Legacy procurement enrolled one binding per merchant. Current scopes can retain a retired listing
+    # beside that supplier's replacement. Each native account has its own dedicated buyer token.
+    key = account["account_id"] if inventory.get("tokens_by_account") else account["supplier_id"]
+    return token_map.get(str(key))
+
+
 def clean_edge(rows, inventory, token_map):
     """Use the enrolled binding for native events and count cutover mirrors once."""
     accounts = {r["account_id"]: r for r in inventory["accounts"]}
@@ -85,7 +92,7 @@ def clean_edge(rows, inventory, token_map):
                 and account and rc.ids(account) == rc.ids(row) and row.get("model") == inventory["model"],
                 "native dispatch differs from enrolled binding",
             )
-            token = token_map.get(str(account["supplier_id"]))
+            token = bound_token(account, inventory, token_map)
             if token is not None or not inventory.get("allow_unknown_tokens"):
                 rc.positive_id(token, "enrolled token record")
             rc.need("token_id" not in row or type(row["token_id"]) is int and row["token_id"] == token,
@@ -275,9 +282,7 @@ def join_window(
     model, gid = inventory["model"], inventory["group_id"]
     by_account = {r["account_id"]: r for r in inventory["accounts"]}
     by_token = {
-        token_map[str(r["supplier_id"])]: r
-        for r in by_account.values()
-        if str(r["supplier_id"]) in token_map
+        token: r for r in by_account.values() if (token := bound_token(r, inventory, token_map)) is not None
     }
     events = clean_edge(edges, inventory, token_map)
     native = [r for r in (usage or []) if r.get("group_id") == gid]
@@ -305,7 +310,7 @@ def join_window(
     a6_owners = Counter(
         (
             r.get("upstream_request_id"),
-            token_map.get(str(by_account[r["account_id"]]["supplier_id"])),
+            bound_token(by_account[r["account_id"]], inventory, token_map),
         )
         for r in native
         if r.get("account_id") in by_account
@@ -319,7 +324,7 @@ def join_window(
             continue
         sid = account["supplier_id"]
         upstream = row.get("upstream_request_id")
-        token = token_map.get(str(sid))
+        token = bound_token(account, inventory, token_map)
         refs = by_request[(account["account_id"], row.get("request_id"))]
         if len(refs) != 1:
             native_counts[
@@ -474,7 +479,7 @@ def provider_failures(requests, provider, edges, inventory, token_map):
         output[rid] = {
             **{k: account[k] for k in (*rc.ID_FIELDS, "account_id")},
             "model": model,
-            "token_id": token_map.get(str(account["supplier_id"])),
+            "token_id": bound_token(account, inventory, token_map),
             "ts": rc.stamp(rc.instant(row["created_at"])),
             "request_id": rid,
             "outcome": "upstream_error",

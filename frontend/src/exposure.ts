@@ -3,10 +3,17 @@ import { z } from 'zod'
 const id = z.number().int().positive().nullish()
 const text = z.string().nullish()
 export const exposureSchema = z.object({
-  desired: z.boolean(), effective: z.boolean().nullable(),
-  status: z.enum(['off', 'pending', 'on', 'error']), version: z.number().int().positive(),
-  reason: text, checked_at: text, applied_plan_id: id, group_id: id, channel_id: id,
-  applied_revision: text, native_status: text,
+  desired: z.boolean(),
+  effective: z.boolean().nullable(),
+  status: z.enum(['off', 'pending', 'on', 'error']),
+  version: z.number().int().positive(),
+  reason: text,
+  checked_at: text,
+  applied_plan_id: id,
+  group_id: id,
+  channel_id: id,
+  applied_revision: text,
+  native_status: text,
 })
 export type Exposure = z.infer<typeof exposureSchema>
 export function exposureLabel(state: Exposure) {
@@ -21,6 +28,7 @@ export function exposureLabel(state: Exposure) {
 export function newestExposure(previous: Exposure | undefined, next: Exposure) {
   if (!previous) return next
   if (previous.version !== next.version) return previous.version > next.version ? previous : next
-  const oldTime = Date.parse(previous.checked_at ?? ''), newTime = Date.parse(next.checked_at ?? '')
+  const oldTime = Date.parse(previous.checked_at ?? ''),
+    newTime = Date.parse(next.checked_at ?? '')
   return Number.isFinite(oldTime) && (!Number.isFinite(newTime) || oldTime > newTime) ? previous : next
 }

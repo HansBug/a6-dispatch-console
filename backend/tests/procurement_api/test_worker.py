@@ -104,3 +104,41 @@ def test_deployed_worker_commands_use_pg_queue_and_preserve_provider_failure(wor
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+def test_daemon_picks_up_committed_work_and_shuts_down_cleanly(workspace_db, tmp_path):
+    import os
+    import signal
+    import subprocess
+    import sys
+    from datetime import timedelta
+    from sqlalchemy import func, select
+    from app.procurement_api.models import ProcurementState
+    from app.procurement_api.service import allocation_for, set_exposure
+
+    dsn = tmp_path / "worker.dsn"
+    dsn.write_text(workspace_db.dsn)
+    env = {**os.environ, "WORKSPACE_DATABASE_URL_FILE":str(dsn), "A6_PROCUREMENT_WORKERS":"2",
+           "A6_EXPOSURE_PRIVATE_DIR": str(tmp_path / "absent-journal"), "A6_API_ORIGIN":"http://127.0.0.1:9",
+           "A6_MARKET_ORIGIN":"http://127.0.0.1:9", "SUB2API_ADMIN_URL":"http://127.0.0.1:9"}
+    process = subprocess.Popen([sys.executable, "-m", "app.procurement_api.worker"], env=env)
+    try:
+        with workspace_db.sessions.begin() as db:
+            register(db)
+            set_exposure(db, "new-model", True, 1)
+            set_exposure(db, "new-model", False, 2)
+            db.get(ProcurementState, "new-model").next_run_at = db.scalar(select(func.now())) + timedelta(hours=1)
+        deadline = time.monotonic() + 18
+        while True:
+            with workspace_db.sessions.begin() as db:
+                result = allocation_for(db, "new-model")
+            if result["exposure"]["status"] == "off" or time.monotonic() >= deadline:
+                break
+            time.sleep(.1)
+        assert result["exposure"]["effective"] is False
+        process.send_signal(signal.SIGTERM)
+        assert process.wait(10) == 0
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()

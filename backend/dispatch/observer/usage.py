@@ -91,7 +91,7 @@ def edge_rows(rows, scope, start, end, pool=PILOT, *, allow_legacy=True):
                     continue
                 seen.add(rid)
             kind = enum(row.get("route_kind"), ("new", "affinity"), "unknown")
-            item = {k: row[k] for k in ("supplier_id", "channel_id", "account_id")}
+            item = {k: row[k] for k in BINDING}
             item.update(
                 ts=stamp(ts),
                 completed_at=stamp(finish),
@@ -134,8 +134,7 @@ def receipt_rows(rows, scope, start, end, pool=PILOT, *, allow_legacy=False):
             nid = integer(row.get("native_id"), 1)
             require(nid is not None)
             item = {
-                "account_id": row["account_id"],
-                "supplier_id": row["supplier_id"],
+                **{k: row[k] for k in BINDING},
                 "ts": stamp(ts),
                 **bill_fields(row, row),
             }

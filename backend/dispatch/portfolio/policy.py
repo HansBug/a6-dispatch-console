@@ -72,6 +72,15 @@ def planning_policy(model, protocol, config_path=None):
                 raise ValueError("invalid planning number")
     if type(policy["max_accounts"]) is not int:
         raise ValueError("invalid account count")
+    for cid, capacity in policy["channel_capacity_per_hour"].items():
+        if (
+            not cid.isascii()
+            or not cid.isdecimal()
+            or int(cid) <= 0
+            or type(capacity) not in (int, float)
+            or not math.isfinite(capacity)
+        ):
+            raise ValueError("invalid channel capacity constraint")
     domains = policy["failure_domain_by_supplier"]
     names = {}
     for sid, name in domains.items():

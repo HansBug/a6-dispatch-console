@@ -29,10 +29,12 @@ jobs:
           POSTGRES_DB: a6workspace
           POSTGRES_USER: a6workspace
           POSTGRES_PASSWORD: local-fixture
+          PGUSER: a6workspace
+          PGDATABASE: a6workspace
         ports: ['5432:5432']
         options: >-
-          --health-cmd 'pg_isready -U a6workspace -d a6workspace'
-          --health-interval 3s --health-timeout 3s --health-retries 20
+          --health-cmd=pg_isready
+          --health-interval=3s --health-timeout=3s --health-retries=20
     env:
       A6_CATALOG_TEST_DSN: postgresql://a6workspace:local-fixture@127.0.0.1:5432/a6workspace
       OPENBLAS_NUM_THREADS: '1'

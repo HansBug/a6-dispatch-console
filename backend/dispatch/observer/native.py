@@ -99,7 +99,7 @@ class Broker:
             return self.cached
 
 
-def inventory_scope(inv, pool=PILOT):
+def inventory_scope(inv, pool=PILOT, *, selected_roster=False):
     require(
         inv.get("version") == 1
         and inv.get("model") == pool.model
@@ -118,7 +118,8 @@ def inventory_scope(inv, pool=PILOT):
         scope[aid]["model"] = pool.model
         if "alias" in row:  # A pre-migration inventory can still describe retained receipts.
             scope[aid]["alias"] = row["alias"]
-    require(len({r["supplier_id"] for r in scope.values()}) == len(rows))
+    if selected_roster:
+        require(len({r["supplier_id"] for r in scope.values()}) == len(rows))
     return scope
 
 
@@ -154,7 +155,7 @@ def native_snapshot(read, inventory, now, pool=PILOT):
         if marker.get("continuity_first") is True:
             bindings = [dict(marker["members"][str(aid)], account_id=aid) for aid in ids]
             live = inventory_scope(dict(version=1, model=pool.model, protocol=pool.protocol,
-                                        group_id=pool.group_id, accounts=bindings), pool)
+                                        group_id=pool.group_id, accounts=bindings), pool, selected_roster=True)
             counts = {}
             rows = {}
             for row in members:
@@ -190,7 +191,7 @@ def native_snapshot(read, inventory, now, pool=PILOT):
         inspected = [r for r in all_inspected if r["account_id"] in committed]
         members = [r for r in members if r["id"] in committed]
         live = inventory_scope(
-            {"version": 1, "model": pool.model, "protocol": pool.protocol, "group_id": pool.group_id, "accounts": inspected}, pool=pool
+            {"version": 1, "model": pool.model, "protocol": pool.protocol, "group_id": pool.group_id, "accounts": inspected}, pool=pool, selected_roster=True
         )
         require(set(live) == committed)
         require(all(all(live[aid][k] == inventory[aid][k] for k in BINDING) for aid in live.keys() & inventory.keys()))

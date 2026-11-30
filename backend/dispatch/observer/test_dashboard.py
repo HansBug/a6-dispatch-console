@@ -1,8 +1,13 @@
 import copy
 import hashlib
+import http.client
 import json
 import os
 import secrets
+import socket
+import subprocess
+import sys
+import time
 import tempfile
 import unittest
 from datetime import timedelta
@@ -23,7 +28,10 @@ class DashboardTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.state = Path(self.tmp.name)
-        config = patch.dict(os.environ, {"WORKSPACE_CONFIG_PATH": str(self.state / "workspace-config/models.json")})
+        config = patch.dict(os.environ, {
+            "WORKSPACE_CONFIG_PATH": str(self.state / "workspace-config/models.json"),
+            "A6_EXPOSURE_STATE_DIR": str(self.state / "procurement-scopes"),
+        })
         config.start()
         self.addCleanup(config.stop)
         self.now = reconcile.now_utc().replace(microsecond=0)
@@ -682,6 +690,62 @@ class DashboardTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 Broker(origin, self.state / "reader.env")
 
+    def test_uvicorn_module_serves_authenticated_catalog_on_loopback(self):
+        from dispatch.observer.portfolio import model_key
+
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            port = listener.getsockname()[1]
+        token = secrets.token_urlsafe(32)
+        credential = self.state / "observer.key"
+        credential.write_text(token)
+        second = "CLI-Chat"
+        self.save("pools.json", {"version": 1, "pools": [
+            {"model": second, "protocol": "chat", "group_id": self.group_id + 2, "channel_id": self.channel_id + 2},
+        ]})
+        (self.state / "native-pools" / model_key(second)).mkdir(parents=True)
+        logs = self.state / "uvicorn.log"
+        with logs.open("wb") as log:
+            process = subprocess.Popen(
+                [sys.executable, "-m", "dispatch.observer.server", "--state", str(self.state), "--port", str(port),
+                 "--workspace-config", str(self.state / "workspace-config" / "models.json"),
+                 "--native-pools", str(self.state / "pools.json")],
+                cwd=Path(native_pool.__file__).resolve().parents[1],
+                env={**os.environ, "WORKSPACE_OBSERVER_TOKEN_FILE": str(credential)}, stdout=log, stderr=log,
+            )
+            try:
+                deadline = time.monotonic() + 10
+                while True:
+                    with socket.socket() as probe:
+                        if probe.connect_ex(("127.0.0.1", port)) == 0:
+                            break
+                    if process.poll() is not None or time.monotonic() >= deadline:
+                        self.fail("observer did not start on loopback")
+                    time.sleep(.05)
+                for path, headers, expected in [
+                    ("/healthz", {}, 200),
+                    ("/api/models", {}, 401),
+                    ("/api/models", {"Authorization": "Bearer " + token}, 200),
+                ]:
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+                    try:
+                        conn.request("GET", path, headers=headers)
+                        response = conn.getresponse()
+                        self.assertEqual(response.status, expected)
+                        body = response.read()
+                        if path == "/api/models" and expected == 200:
+                            self.assertEqual({m["model"] for m in json.loads(body)["models"]}, {self.model, second})
+                    finally:
+                        conn.close()
+            finally:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+        self.assertNotIn(token, logs.read_text())
+
     def test_cached_continuous_route_remains_valid_until_verified_native_target_expires(self):
         marker = self.channel["features_config"]["a6_dispatch"]["models"][self.model]
         marker.update(continuity_first=True, continuity_state="protected", merchant_cap=1.0,
@@ -806,6 +870,22 @@ class DashboardTest(unittest.TestCase):
         self.assertIsNone(wrong["settled_amount_usd"])
         self.assertEqual(self.app.model("Claude-X", 1)["settled_amount_usd"], 13)
 
+    def test_replaced_listing_receipts_remain_in_their_model_window_and_original_account(self):
+        current = self.edge(1, -60)
+        retired = {**self.edge(1, -120), "account_id": 81, "listing_id": 42, "channel_id": 77,
+                   "request_id": "past-account"}
+        retired["billing_join"].update(native_account_id=81, actual_channel_id=77, cost_usd=".12")
+        inventory = {**self.inventory, "accounts": [*self.inventory["accounts"],
+                     {"account_id": 81, "supplier_id": 101, "channel_id": 77, "listing_id": 42}]}
+        self.save("inventory.json", inventory)
+        self.traffic([current, retired], [self.receipt(current), self.receipt(retired)])
+        view = self.app.overview(1)
+        self.assertTrue(view["routing"]["serving"])
+        self.assertEqual((view["stats"]["attempts"], view["stats"]["spend_usd"]), (2, .1202))
+        merchant = next(r for r in view["merchants"] if r["account_id"] == 1)
+        self.assertEqual((merchant["attempts"], merchant["spend_usd"]), (1, .0002))
+        self.assertEqual({r["listing_id"] for r in view["requests"]}, {42, 301})
+
     def test_same_catalog_revision_tracks_checked_binding_and_rejects_older_readback(self):
         model = "Checked.Chat"
         row = dict(model=model, protocol="chat", enabled=True, vendor="other", revision=1)
@@ -848,7 +928,19 @@ class DashboardTest(unittest.TestCase):
                     member["credentials"]["base_url"] = base
                     member["extra"].update(profile)
                     member["extra"]["a6_pool"]["protocol"] = tag
-                app = Overview(self.state / proto, lambda: (channel, group, members), pool)
+                from dispatch.broker.read_broker import projection
+                from dispatch.broker.scope import Pool
+
+                authorized = Pool(model, proto, gid, cid, {i: {**b, "model": model, "account_id": i}
+                                  for i, b in enumerate(self.scope, 1)}, self.stamp(-5), self.rev, True)
+                def read_from_broker():
+                    page = dict(total=len(members), items=members, page=1, page_size=100)
+                    return (
+                        projection(f"channels/{cid}", channel, authorized, None, ""),
+                        projection(f"groups/{gid}", group, authorized, None, ""),
+                        projection("accounts", page, authorized, (1, 100), "")["items"],
+                    )
+                app = Overview(self.state / proto, read_from_broker, pool)
                 active = app.overview(1)
                 self.assertEqual(active["routing"]["weights"]["101"], 50)
                 self.assertTrue(active["routing"]["serving"])

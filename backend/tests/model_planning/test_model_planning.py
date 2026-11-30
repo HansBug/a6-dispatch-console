@@ -484,3 +484,64 @@ class ModelPlanning(TestCase):
         for sid, case in plan["failovers"].items():
             if sid in ("1", "2"):
                 self.assertFalse({"1", "2"} & case["weights"].keys())
+
+    def test_recent_exact_settled_traffic_proves_capacity_when_market_depth_is_missing(self):
+        row = offer(1, "chat", self.now)
+        row["b24"] = []
+        self.write(
+            "enriched.jsonl",
+            [
+                self.event(
+                    row,
+                    i,
+                    billing_join=dict(
+                        status="verified",
+                        native_account_id=501,
+                        token_id=601,
+                        actual_channel_id=101,
+                        fallback_used=False,
+                        settlement="incremental",
+                        a6_request_sha256=f"settled-{i}",
+                        cost_usd="0.001",
+                    ),
+                )
+                for i in range(40)
+            ],
+        )
+        result = self.compute([row], "chat")
+        self.assertEqual(result["status"], "ready")
+        (selected,) = result["plan"]["accounts"]
+        self.assertEqual(selected["capacity_source"], "settled_native_completions")
+        self.assertAlmostEqual(selected["capacity_per_hour"], 10)
+        self.assertNotIn("token_id", json.dumps(result))
+
+    def test_reused_debit_and_a_mismatching_price_never_calibrate_a_new_contract(self):
+        row = offer(1, "messages", self.now)
+        quote = {k: v for k, v in row.items() if k.endswith("_price_micros")}
+        bill = dict(
+            status="verified",
+            settlement="incremental",
+            native_account_id=501,
+            token_id=601,
+            actual_channel_id=101,
+            fallback_used=False,
+            a6_request_sha256="shared-debit",
+            cost_usd="200",
+        )
+        events = [self.event(row, i, price_micros=quote, billing_join=bill) for i in range(2)]
+        events.append(
+            self.event(
+                row,
+                4,
+                price_micros=dict(quote, input_price_micros=1),
+                billing_join=dict(bill, a6_request_sha256="different-tariff"),
+            )
+        )
+        self.write("enriched.jsonl", events)
+        result = self.compute([row], "messages")
+        (selected,) = result["evidence"]["analysis"]["accounts"]
+        self.assertEqual(selected["local_outcomes"], 3)
+        self.assertEqual(selected["verified_receipts"], 1)
+        self.assertEqual(selected["calibrated_receipts"], 0)
+        self.assertEqual(selected["price_local_weight"], 0)
+        self.assertIsNone(selected["verified_success_price_factor"])

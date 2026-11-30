@@ -212,6 +212,29 @@ def _code(value, allowed, fallback):
     return value if isinstance(value, str) and value in allowed else fallback
 
 
+def _fraction(value):
+    return type(value) in (int, float) and math.isfinite(value) and 0 <= value <= 1
+
+
+def _valid_assignments(plan):
+    accounts, failovers = plan.get("accounts"), plan.get("failovers")
+    if not isinstance(accounts, list) or not accounts or not isinstance(failovers, dict):
+        return False
+    if any(not isinstance(a, dict) or not _fraction(a.get("share")) or
+           not all(_positive_id(a.get(k)) for k in ("supplier_id", "channel_id", "listing_id"))
+           for a in accounts):
+        return False
+    if not math.isclose(sum(a["share"] for a in accounts), 1, abs_tol=1e-5):
+        return False
+    members = {str(a["supplier_id"]) for a in accounts}
+    for case in failovers.values():
+        if not isinstance(case, dict) or not isinstance(case.get("weights"), dict):
+            return False
+        if any(str(key) not in members or not _fraction(share) for key, share in case["weights"].items()):
+            return False
+    return True
+
+
 def _outcome(result, job):
     try:
         status, plan = result["status"], result.get("plan")
@@ -222,12 +245,8 @@ def _outcome(result, job):
                                  plan.get("protocol") != job.protocol):
             raise ValueError
         if status == "ready":
-            if (not plan or plan.get("feasible") is not True or not plan.get("revision") or
-                    type(plan.get("asof")) is not int or not isinstance(plan.get("accounts"), list)):
-                raise ValueError
-            shares = [a["share"] for a in plan["accounts"]]
-            if (not shares or any(type(v) not in (int, float) or not math.isfinite(v) or not 0 <= v <= 1
-                                  for v in shares) or not math.isclose(sum(shares), 1, abs_tol=1e-5)):
+            if (not plan or plan.get("feasible") is not True or not isinstance(plan.get("revision"), str)
+                    or not plan["revision"] or type(plan.get("asof")) is not int or not _valid_assignments(plan)):
                 raise ValueError
         json.dumps([plan, evidence], allow_nan=False)
         reason = None if status == "ready" else _code(result.get("reason"), _PLAN_REASONS, "no_feasible_allocation"
@@ -287,13 +306,13 @@ def selected_plan_suppliers(db: Session) -> set[int]:
     now = _now(db)
     selected = set()
     for asof, accounts, failovers, ttl in db.execute(query):
-        if not _fresh_asof(asof, ttl, now):
+        if not _fresh_asof(asof, ttl, now) or not isinstance(accounts, list) or not isinstance(failovers, dict):
             continue
         # Outage maps are keyed by supplier ID. Unselected zero-share spares stay neutral.
         standby = {key for case in (failovers or {}).values() for key, share in case.get("weights", {}).items()
                    if type(share) in (float, int) and share > 0}
         selected.update(account["supplier_id"] for account in accounts
-                        if _readback_id(account.get("supplier_id")) and
+                        if _positive_id(account.get("supplier_id")) and
                         (account["share"] > 0 or str(account["supplier_id"]) in standby))
     return selected
 
@@ -349,7 +368,7 @@ def current_publication(db: Session, job: PublicationJob) -> bool:
     return True
 
 
-def _readback_id(value):
+def _positive_id(value):
     return value if type(value) is int and 0 < value <= 9_007_199_254_740_991 else None
 
 
@@ -372,18 +391,18 @@ def complete_publication(db: Session, job: PublicationJob, result: dict) -> bool
     if row.effective is not None:
         row.checked_at = now
     for field in ("group_id", "channel_id"):
-        observed = _readback_id(result.get(field))
+        observed = _positive_id(result.get(field))
         if observed is not None:
             setattr(row, field, observed)
     revision = result.get("applied_revision")
     row.applied_revision = revision if isinstance(revision, str) and re.fullmatch(r"[a-f0-9]{16,64}", revision) else None
     applied_id = str(result.get("applied_plan_id", ""))
-    confirmed = (job.plan_id is not None and str(job.plan_id) == applied_id and row.effective is True
-                 and row.applied_revision is not None)
-    if confirmed:
-        row.applied_plan_id = job.plan_id
-    elif row.effective is not True or str(row.applied_plan_id) != applied_id or not row.applied_revision:
-        row.applied_plan_id = None
+    row.applied_plan_id = None
+    if row.effective is True and row.applied_revision and re.fullmatch(r"[1-9][0-9]{0,15}", applied_id):
+        # A worker may have crashed after committing an older native head but before saving its acknowledgment.
+        row.applied_plan_id = db.scalar(sa.select(PlanAttempt.id).where(PlanAttempt.model == job.model,
+                                      PlanAttempt.id == int(applied_id), PlanAttempt.status == "ready"))
+    confirmed = job.plan_id is not None and row.applied_plan_id == job.plan_id
 
     model = _model(db, job.model)
     state = db.get(ProcurementState, job.model, populate_existing=True)

@@ -9,7 +9,8 @@ export default defineConfig({
     launchOptions: { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined },
   },
   webServer: {
-    command: 'npx --no-install vite build && npx --no-install vite preview --host 127.0.0.1 --port 4178 --strictPort',
+    command:
+      'npx --no-install vite build && npx --no-install vite preview --host 127.0.0.1 --port 4178 --strictPort',
     url: baseURL,
     reuseExistingServer: false,
   },

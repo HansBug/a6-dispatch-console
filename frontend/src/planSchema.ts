@@ -7,39 +7,68 @@ const text = z.string().nullish()
 const id = z.number().int().positive()
 const fieldMap = z.record(z.string(), z.unknown())
 const share = z.number().finite().min(0).max(1)
-const identity = z.object({supplier_id: id, channel_id: id, listing_id: id})
-const binding = identity.extend({
-  model: z.string().optional(), role: z.string(), share,
-}).passthrough()
+const identity = z.object({ supplier_id: id, channel_id: id, listing_id: id })
+const binding = identity
+  .extend({
+    model: z.string().optional(),
+    role: z.string(),
+    share,
+  })
+  .passthrough()
 
-const plan = z.object({
-  model: modelKey, protocol: z.string(), feasible: z.boolean().nullable(), accounts: z.array(binding),
-  revision: text,
-}).passthrough()
+const plan = z
+  .object({
+    model: modelKey,
+    protocol: z.string(),
+    feasible: z.boolean().nullable(),
+    accounts: z.array(binding),
+    revision: text,
+  })
+  .passthrough()
 const summary = z.object({
-  id, status: z.string(), calculated_at: text, reason: text,
+  id,
+  status: z.string(),
+  calculated_at: text,
+  reason: text,
 })
-const run = summary.extend({ plan: plan.nullish(), evidence: publicRecord.partial({model: true}).nullish() })
-export const allocationSchema = z.object({
-  model: modelKey, protocol: z.string(), status: z.enum(['queued','running','ready','infeasible','error','paused']),
-  latest: run.nullable(), last_success: run.nullable(), history: z.array(summary), next_run_at: text, exposure: exposureSchema,
-}).superRefine((value, ctx) => {
-  for (const record of [value.latest, value.last_success]) {
-    if ((record?.evidence?.model && record.evidence.model !== value.model) ||
-        (record?.evidence?.protocol && record.evidence.protocol !== value.protocol)) {
-      ctx.addIssue({code: 'custom', message: '行情与当前型号或协议不一致'})
-    }
-    const strategy = record?.plan
-    if (!strategy) continue
-    const keys = strategy.accounts.map(listingKey)
-    if (strategy.model !== value.model || strategy.protocol !== value.protocol ||
-        strategy.accounts.some(row => row.model && row.model !== value.model) ||
+const run = summary.extend({
+  plan: plan.nullish(),
+  evidence: publicRecord.partial({ model: true }).nullish(),
+})
+export const allocationSchema = z
+  .object({
+    model: modelKey,
+    protocol: z.string(),
+    status: z.enum(['queued', 'running', 'ready', 'infeasible', 'error', 'paused']),
+    latest: run.nullable(),
+    last_success: run.nullable(),
+    history: z.array(summary),
+    next_run_at: text,
+    exposure: exposureSchema,
+  })
+  .superRefine((value, ctx) => {
+    for (const record of [value.latest, value.last_success]) {
+      if (
+        (record?.evidence?.model && record.evidence.model !== value.model) ||
+        (record?.evidence?.protocol && record.evidence.protocol !== value.protocol)
+      ) {
+        ctx.addIssue({ code: 'custom', message: '行情与当前型号或协议不一致' })
+      }
+      const strategy = record?.plan
+      if (!strategy) continue
+      const keys = strategy.accounts.map(listingKey)
+      if (
+        strategy.model !== value.model ||
+        strategy.protocol !== value.protocol ||
+        strategy.accounts.some((row) => row.model && row.model !== value.model) ||
         new Set(keys).size !== keys.length ||
-        (strategy.feasible === true && Math.abs(strategy.accounts.reduce((sum, row) => sum + row.share, 0) - 1) > 0.00001)) {
-      ctx.addIssue({code: 'custom', message: '方案与型号、协议或商户份额不一致'})
+        (strategy.feasible === true &&
+          Math.abs(strategy.accounts.reduce((sum, row) => sum + row.share, 0) - 1) > 0.00001)
+      ) {
+        ctx.addIssue({ code: 'custom', message: '方案与型号、协议或商户份额不一致' })
+      }
     }
-  }
-})
+  })
 export type ModelAllocation = z.infer<typeof allocationSchema>
 export type PlanRun = z.infer<typeof run>
 
@@ -47,20 +76,26 @@ export function currentPlan(allocation?: ModelAllocation) {
   return allocation?.status === 'ready' && allocation.latest?.plan?.feasible ? allocation.latest : null
 }
 export function marketEvidence(allocation?: ModelAllocation): PublicAnalysis | null {
-  const evidence = allocation?.latest?.evidence?.market ? allocation.latest.evidence : allocation?.last_success?.evidence
+  const evidence = allocation?.latest?.evidence?.market
+    ? allocation.latest.evidence
+    : allocation?.last_success?.evidence
   if (!allocation || !evidence?.market) return null
-  return {...evidence, model: allocation.model, protocol: allocation.protocol}
+  return { ...evidence, model: allocation.model, protocol: allocation.protocol }
 }
 export function merchantEstimates(run: PlanRun) {
   const evidence = run.evidence
   const readings = new Map<string, Record<string, unknown>>()
-  for (const row of [...(evidence?.market?.listings ?? []), ...z.array(fieldMap).catch([]).parse(evidence?.analysis?.accounts)]) {
+  for (const row of [
+    ...(evidence?.market?.listings ?? []),
+    ...z.array(fieldMap).catch([]).parse(evidence?.analysis?.accounts),
+  ]) {
     const keys = identity.safeParse(row)
     if (keys.success) {
       const key = listingKey(keys.data)
-      readings.set(key, {...readings.get(key), ...row})
+      readings.set(key, { ...readings.get(key), ...row })
     }
   }
-  return [...(run.plan?.accounts ?? [])].sort((a,b) => b.share - a.share || a.supplier_id - b.supplier_id)
-    .map(row => ({ ...readings.get(listingKey(row)), ...row } as typeof row))
+  return [...(run.plan?.accounts ?? [])]
+    .sort((a, b) => b.share - a.share || a.supplier_id - b.supplier_id)
+    .map((row) => ({ ...readings.get(listingKey(row)), ...row }) as typeof row)
 }

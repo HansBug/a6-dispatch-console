@@ -1,6 +1,6 @@
 from typing import Annotated
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Request
+from fastapi import APIRouter, Depends
 from sqlalchemy import select
 
 from .. import domain
@@ -46,32 +46,28 @@ def model_history(model_id: str, db: DB):
     }
 
 
-def changed(db, actor, action, subject, result, request, tasks):
+def changed(db, actor, action, subject, result):
     audit(db, actor.id, action, subject)
-    tasks.add_task(request.app.state.runtime.request_publish)
+    db.info["publish_catalog"] = True
     return result
 
 
 @router.post("/models", status_code=201)
-def create_model(data: NewModel, request: Request, tasks: BackgroundTasks, db: DB, actor: Operator):
+def create_model(data: NewModel, db: DB, actor: Operator):
     result = domain.create_model(db, data.model_dump(exclude_unset=True))
-    return changed(db, actor, "model.create", data.model, result, request, tasks)
+    return changed(db, actor, "model.create", data.model, result)
 
 
 @router.patch("/models/{model_id}")
-def update_model(
-    model_id: str, data: EditModel, request: Request, tasks: BackgroundTasks, db: DB, actor: Operator
-):
+def update_model(model_id: str, data: EditModel, db: DB, actor: Operator):
     result = domain.update_model(db, model_id, data.model_dump(exclude_unset=True))
-    return changed(db, actor, "model.update", model_id, result, request, tasks)
+    return changed(db, actor, "model.update", model_id, result)
 
 
 @router.delete("/models/{model_id}")
-def delete_model(
-    model_id: str, data: Revision, request: Request, tasks: BackgroundTasks, db: DB, actor: Operator
-):
+def delete_model(model_id: str, data: Revision, db: DB, actor: Operator):
     result = domain.delete_model(db, model_id, data.model_dump())
-    return changed(db, actor, "model.remove", model_id, result, request, tasks)
+    return changed(db, actor, "model.remove", model_id, result)
 
 
 @router.get("/merchant-colors", dependencies=[Depends(require_viewer)])
@@ -80,6 +76,6 @@ def colors(db: DB):
 
 
 @router.put("/merchant-colors")
-def set_colors(data: ColorUpdate, request: Request, tasks: BackgroundTasks, db: DB, actor: Admin):
+def set_colors(data: ColorUpdate, db: DB, actor: Admin):
     result = domain.set_colors(db, data.model_dump())
-    return changed(db, actor, "colors.update", None, result, request, tasks)
+    return changed(db, actor, "colors.update", None, result)

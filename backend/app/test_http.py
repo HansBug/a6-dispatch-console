@@ -240,6 +240,33 @@ class WorkspaceHTTP(unittest.TestCase):
         finally:
             independent.close()
 
+    def test_catalog_is_visible_to_observer_before_response_headers_are_sent(self):
+        headers = self.sign()
+        before = self.client.get('/api/workspace/models').json()['revision']
+        visible = []
+        model = 'Before-Response'
+        path = Path(self.tmp.name) / 'models.json'
+
+        async def capture(scope, receive, send):
+            async def observe(message):
+                if message['type'] == 'http.response.start':
+                    document = json.loads(path.read_text())
+                    visible.append((document['revision'], [r['model'] for r in document['models']]))
+                await send(message)
+            await app(scope, receive, observe)
+
+        with closing(TestClient(capture, base_url=self.origin)) as browser:
+            browser.cookies.update(self.client.cookies)
+            with patch.object(domain, 'validate_model', return_value={'model': model, 'protocol': 'chat'}):
+                created = browser.post('/api/workspace/models', json={'expected_revision': before, 'model': model}, headers=headers)
+            self.assertEqual(created.status_code, 201, created.text)
+            removed = browser.request('DELETE', '/api/workspace/models/'+model, json={'expected_revision': created.json()['revision']}, headers=headers)
+            self.assertEqual(removed.status_code, 200, removed.text)
+        self.assertEqual(visible[0][0], before + 1)
+        self.assertIn(model, visible[0][1])
+        self.assertEqual(visible[1][0], before + 2)
+        self.assertNotIn(model, visible[1][1])
+
     def test_concurrent_username_creation_reserves_one_account(self):
         headers = self.sign()
         data = {'username': 'reserved-name', 'role': 'viewer', 'password': secrets.token_urlsafe(24)}

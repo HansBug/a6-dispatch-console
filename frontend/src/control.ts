@@ -16,7 +16,6 @@ const user = z.object({
   updated_at: z.string().nullish(),
 })
 const workspaceSchema = z.object({
-  active_model: z.string().nullish(), group_id: z.number().int().positive().nullish(),
   api_origin: z.string().nullable(), market_origin: z.string().nullable(), native_origin: z.string().nullable(),
 })
 const session = z.object({ user: user.nullable(), csrf_token: z.string().nullable(), workspace: workspaceSchema.nullish() })

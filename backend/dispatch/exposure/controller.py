@@ -167,6 +167,9 @@ class Exposure:
             name = purchasing.identity(row)
             tx = self.record["bindings"].get(name)
             if tx is None:
+                require(not any(other.get("inherited") and not other.get("bound")
+                        and other["candidate"]["supplier_id"] == row["supplier_id"]
+                        for other in self.record["bindings"].values()), "binding_unverified")
                 tx = purchasing.new_record(self.model, row)
                 self.record["bindings"][name] = tx
                 self.save()

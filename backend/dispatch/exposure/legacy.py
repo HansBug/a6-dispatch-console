@@ -1,8 +1,11 @@
 """Handoff of an existing single-writer Responses installation on its original lock inodes."""
 
 import hmac
-from pathlib import Path
+import re
+import secrets
+import time
 
+from dispatch import a6_bind as bind
 from dispatch import a6_provision as provision
 from dispatch import native_pool as np
 from dispatch import reconcile as rc
@@ -43,6 +46,63 @@ def legacy_status(worker):
                   applied_revision=head["revision"])
 
 
+def pending_orders(worker, private, incumbents):
+    path = private / "continuous-enrollments.json"
+    if not path.exists():
+        return {}
+    data = provision.private_read(path)
+    scope = {"profile": "continuous", "version": 1, "owner": worker.owner, "model": worker.model,
+             "group_id": worker.gid, "channel_id": worker.cid}
+    require(all(data.get(k) == v for k, v in scope.items()) and isinstance(data.get("pending"), dict),
+            "ownership_conflict")
+    orders = {}
+    for sid, source in data["pending"].items():
+        candidate = {k: source["candidate"][k] for k in np.IDENTITY}
+        require(str(candidate["supplier_id"]) == sid and source.get("model") == worker.model
+                and re.fullmatch("[a-f0-9]{48}", source.get("id", "")) and
+                source.get("item") == spot_a6.new_item(worker.model, candidate), "ownership_conflict")
+        tid = source.get("token_id")
+        if sid in incumbents:
+            # The legacy generation can commit before its pending entry is unlinked.
+            owner_record = incumbents[sid]
+            require(tid == owner_record["token_id"] and source["item"]["name"] == owner_record["name"],
+                    "ownership_conflict")
+            continue
+        tx = {"id": source["id"], "model": worker.model, "item": source["item"], "candidate": candidate,
+              "attempted_at": source.get("attempted_at"), "token_id": tid, "inherited": True}
+        identity = buyer.identity(candidate)
+        require(identity not in orders, "ownership_conflict")
+        orders[identity] = tx
+        try:
+            found = provision.search_names(worker.buyer, [tx["item"]]).get(sid)
+        except (OSError, bind.APIError):
+            found = None
+            tx["unconfirmed_lookup"] = True
+        if found or tid:
+            require(not (found and tid and found != tid) and type(tx["attempted_at"]) is int, "ownership_conflict")
+            token = spot_a6.token_row(worker.buyer, worker.owner, {
+                "token_id": tid or found, "name": tx["item"]["name"], "model_name": worker.model})
+            require(token["unlimited_quota"] is True and tx["attempted_at"] - 3 <= token["created_time"] <= time.time() + 3
+                    and (tid or token["used_quota"] == 0), "ownership_conflict")
+            tx["token_id"] = token["id"]
+        # Stage may have reached native before either the import acknowledgement or binding was journaled.
+        native_rows = [a for a in worker.admin.pages("/admin/accounts", platform="openai")
+                       if (a.get("extra") or {}).get("a6_procurement_txid") == tx["id"]]
+        require(len(native_rows) <= 1 and (native_rows or not source.get("binding")), "ownership_conflict")
+        if native_rows:
+            row = native_rows[0]
+            aid = np.positive_id(row["id"], "account ID")
+            require(tx["token_id"] and (not source.get("binding") or source["binding"].get("account_id") == aid),
+                    "ownership_conflict")
+            key = buyer.reveal(worker.buyer, tx["token_id"])
+            if source.get("key"):
+                require(hmac.compare_digest(key, source["key"]), "binding_unverified")
+            native.inspect(worker.admin, worker.model, "responses", aid, candidate, key, worker.gid,
+                           legacy=True, allow_unbound=True)
+            tx.update(account_id=aid, native_started=True, bound=row.get("group_ids") == [worker.gid])
+    return orders
+
+
 def adopt(worker):
     model, gid, cid = worker.model, worker.gid, worker.cid
     state, private = worker.legacy_root / "state", worker.legacy_root / "private" / "procurement"
@@ -57,17 +117,18 @@ def adopt(worker):
     plan = docs["plan"]
     require(plan.get("model") == model and plan.get("protocol") == "responses" and
             str(docs["ledger"]["owner"]) == worker.owner, "ownership_conflict")
-    for name in ("continuous-enrollments.json", "transaction.json"):
-        if (private / name).exists():
-            held = provision.private_read(private / name)
-            require(not held.get("pending") and not held.get("candidate") and not held.get("id"), "legacy_writer")
-    require(not docs["ledger"].get("held"), "legacy_writer")
+    require(not (private / "transaction.json").exists() and not docs["ledger"].get("held"), "legacy_writer")
     targets = spot_a6.owned(docs, worker.owner)
     np.checked_secrets(plan, docs["keys"])
     rows = np.plan_rows(plan)
     by_sid = {row["supplier_id"]: row for row in rows}
-    require(store.scope_document(rows, model, gid, cid) ==
-            provision.private_read(state / "procurement-scope" / "owned.json"), "ownership_conflict")
+    orders = pending_orders(worker, private, docs["ledger"]["accounts"])
+    staged = [{**tx["candidate"], "account_id": tx["account_id"], "model": model} for tx in orders.values()
+              if tx.get("account_id")]
+    scope_readback = provision.private_read(state / "procurement-scope" / "owned.json")
+    published_ids = {r["account_id"] for r in scope_readback["accounts"]}
+    expected = store.scope_document(rows + [r for r in staged if r["account_id"] in published_ids], model, gid, cid)
+    require(expected == scope_readback, "ownership_conflict")
     group = worker.admin.call("GET", f"/admin/groups/{gid}")
     require(group.get("id") == gid, "ownership_conflict")
     np.check_group(group, [], model)
@@ -75,7 +136,8 @@ def adopt(worker):
     channel, old = native.checked_channel(worker.admin, model, worker.protocol, gid, cid, legacy=True)
     require(channel["name"] == "A6 Dispatch " + model, "ownership_conflict")
     members = {a["id"] for a in worker.admin.pages("/admin/accounts", group=gid)}
-    require(members == {r["account_id"] for r in rows} and set(old["account_ids"]) <= members, "ownership_conflict")
+    bound_ids = {r["account_id"] for r in rows} | {tx["account_id"] for tx in orders.values() if tx.get("bound")}
+    require(members == bound_ids and set(old["account_ids"]) <= members, "ownership_conflict")
     # The current generation owns these original token/account IDs, including retired or currently down rows.
     # Match both private exports first. The fresh registry records a pin proof only for an actually published plan.
     for t in targets:
@@ -91,14 +153,17 @@ def adopt(worker):
               "token_id": tid, "bound": True, "account_id": row["account_id"], "item": {"name": owner_record["name"]}}
         require(worker.record["bindings"].get(k, tx) == tx, "ownership_conflict")
         worker.record["bindings"][k] = tx
+    for identity, tx in orders.items():
+        prior = worker.record["bindings"].get(identity)
+        require(not prior or prior.get("id") == tx["id"], "ownership_conflict")
+        worker.record["bindings"][identity] = tx
     if not claim.exists():
-        import secrets
         worker.record.update(claim_id=secrets.token_hex(24), group_id=gid, channel_id=cid,
                              original_group_description=group.get("description") or "")
         worker.save()
         worker.check()
         provision.store_private(claim, {**guard, "claim_id": worker.record["claim_id"], "claimed_at": rc.stamp(rc.now_utc())})
-    for row in rows:
+    for row in [*rows, *staged]:
         aid = row["account_id"]
         account = worker.admin.call("GET", f"/admin/accounts/{aid}")
         marker = account["extra"]["a6_pool"]

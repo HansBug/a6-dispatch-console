@@ -1,7 +1,9 @@
 import hashlib
 import json
+import os
 import tempfile
 import unittest
+from unittest.mock import patch
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -85,6 +87,9 @@ class ModelSampling(unittest.TestCase):
         )
         self.scopes = self.state / "procurement-scopes"
         self.scopes.mkdir()
+        env = patch.dict(os.environ, {"A6_EXPOSURE_STATE_DIR": str(self.scopes)})
+        env.start()
+        self.addCleanup(env.stop)
         self.audit = self.state / "native-dispatch"
         self.audit.mkdir()
         self.native, self.buyer = Native(), Buyer()
@@ -359,6 +364,109 @@ class ModelSampling(unittest.TestCase):
         (event,) = self.rows("enriched.jsonl")
         self.assertEqual(event["input_tokens"], 22)
         self.assertEqual((event["cached_input_tokens"], event["cache_creation_input_tokens"]), (4, 2))
+
+    def test_retired_and_current_listings_of_one_supplier_keep_separate_tokens(self):
+        self.scope["accounts"].append(
+            dict(self.member, account_id=32, token_id=72, listing_id=52, channel_id=62)
+        )
+        self.write_scope()
+        second = dict(
+            self.usage, id=102, account_id=32, request_id="client:b", upstream_request_id="provider-b"
+        )
+        self.native.usage = [self.usage, second]
+        self.buyer.items[71] = [self.bill]
+        self.buyer.items[72] = [dict(self.bill, id=302, token_id=72, channel=62, request_id="provider-b")]
+        self.sample()
+        self.assertEqual(
+            {(r["account_id"], r["token_id"], r["charge_id"]) for r in self.rows("native-receipts.jsonl")},
+            {(31, 71, 301), (32, 72, 302)},
+        )
+
+    def test_once_entrypoint_uses_only_ledger_gets_and_separates_the_credentials(self):
+        import httpx
+
+        client_class = httpx.Client
+        calls = []
+
+        def handle(request):
+            self.assertEqual(request.method, "GET")
+            parts = request.url
+            calls.append(parts.path)
+            if parts.path.startswith("/api/v1/admin/"):
+                self.assertEqual(request.headers.get("x-api-key"), "test-native-read")
+                self.assertNotIn("authorization", request.headers)
+                self.assertEqual(parts.params["group_id"], "9")
+                data = dict(
+                    total=1 if parts.path.endswith("/usage") else 0,
+                    page=1,
+                    page_size=100,
+                    items=[self.usage] if parts.path.endswith("/usage") else [],
+                )
+                return httpx.Response(200, json={"code": 0, "data": data})
+            self.assertNotIn("x-api-key", request.headers)
+            if parts.path == "/api/status":
+                self.assertNotIn("authorization", request.headers)
+                return httpx.Response(200, json={"success": True, "data": {"quota_per_unit": 500000}})
+            self.assertEqual(parts.path, "/api/log/self/incremental")
+            self.assertEqual(
+                (request.headers["authorization"], request.headers["New-Api-User"]), ("test-buyer-read", "11")
+            )
+            self.assertEqual(parts.params["token_id"], "71")
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "data": {
+                        "items": [self.bill],
+                        "data_through": 1900000000,
+                        "settlement_delay_seconds": 15,
+                        "pending": False,
+                        "has_more": False,
+                    },
+                },
+            )
+
+        config = self.state / "sampler.env"
+        config.touch(mode=0o600)
+        config.write_text(
+            "SUB2API_ADMIN_KEY=test-native-read\nA6_USER_ID=11\nA6_SYSTEM_ACCESS_TOKEN=test-buyer-read\n"
+        )
+        with (
+            patch.dict(os.environ, {"A6_SAMPLING_CREDENTIALS_FILE": str(config)}),
+            patch.object(sampling.rc, "now_utc", return_value=self.now),
+            patch.object(
+                sampling.httpx,
+                "Client",
+                side_effect=lambda **kw: client_class(transport=httpx.MockTransport(handle), **kw),
+            ),
+        ):
+            self.assertEqual(sampling.main(["once", "--state", str(self.state)]), 0)
+        self.assertEqual(
+            set(calls),
+            {
+                "/api/v1/admin/usage",
+                "/api/v1/admin/ops/requests",
+                "/api/v1/admin/ops/upstream-errors",
+                "/api/status",
+                "/api/log/self/incremental",
+            },
+        )
+        (row,) = self.rows("enriched.jsonl")
+        self.assertEqual(row["billing_join"]["cost_usd"], "0.00025")
+
+    def test_colliding_native_groups_do_not_authorize_either_model(self):
+        from dispatch.broker.scope import read_scopes
+
+        self.scope = dict(
+            self.scope,
+            model="second-model",
+            channel_id=29,
+            accounts=[dict(self.member, model="second-model", account_id=91, token_id=92)],
+        )
+        self.write_scope()
+        self.assertFalse(read_scopes(self.state))
+        self.assertEqual(self.sample()["status"], "unregistered")
+        self.assertFalse(self.out.exists())
 
     def test_broker_multiple_registries_hide_cross_group_and_credentials(self):
         from fastapi.testclient import TestClient

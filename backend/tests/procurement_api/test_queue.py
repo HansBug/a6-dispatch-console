@@ -395,3 +395,36 @@ def test_palette_selection_uses_only_fresh_positive_or_real_failover_suppliers(s
         complete_plan(db,retry,{"status":"infeasible","reason":"no_tradeable_capacity","evidence":{}})
         assert selected_plan_suppliers(db) == set()
         assert {c.supplier_id for c in db.scalars(select(MerchantColor)) if c.selected} == set()
+
+
+def test_invalid_candidate_or_outage_structure_becomes_durable_failure(sessions):
+    from app.procurement_api.service import claim_plan, complete_plan, allocation_for
+    with sessions.begin() as db:
+        register(db)
+        job = claim_plan(db)
+        result = success(job)
+        result["plan"]["failovers"] = ["not a supplier outage map"]
+        complete_plan(db, job, result)
+        doc = allocation_for(db, job.model)
+        assert doc["status"] == "error" and doc["latest"]["reason"] == "invalid_planner_result"
+        assert doc["last_success"] is None
+
+
+def test_verified_older_native_head_recovers_its_saved_plan_id_after_lost_ack(sessions):
+    from app.procurement_api.service import (allocation_for, claim_plan, claim_publication, complete_plan,
+                                             complete_publication, set_exposure)
+    with sessions.begin() as db:
+        register(db)
+        plan = claim_plan(db)
+        complete_plan(db, plan, success(plan))
+        old_id = allocation_for(db, plan.model)["latest"]["id"]
+        make_due(db)
+        newer = claim_plan(db)
+        complete_plan(db, newer, success(newer, revision="e3c2f4a600000001"))
+        set_exposure(db, plan.model, True, 1)
+        opening = claim_publication(db)
+        complete_publication(db, opening, {"status":"degraded", "reason":"price_changed", "effective":True,
+                             "applied_plan_id":str(old_id), "applied_revision":"abcd100020003000"})
+        result = allocation_for(db, plan.model)["exposure"]
+        assert result["status"] == "error" and result["effective"] is True
+        assert result["applied_plan_id"] == old_id and result["applied_plan_id"] != opening.plan_id

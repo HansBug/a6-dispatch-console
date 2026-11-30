@@ -6,13 +6,10 @@ import { configureMerchantColors } from './merchantVisuals'
 import { requireSignIn } from './control'
 import type { Route } from './navigation'
 
-class ObservationError extends Error {
-  constructor(readonly status: number) { super('HTTP ' + status) }
-}
 async function read<S extends ZodType>(path: string, schema: S, signal: AbortSignal): Promise<output<S>> {
   const res = await fetch(path, { method: 'GET', credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal })
   if (res.status === 401 && !signal.aborted) requireSignIn()
-  if (!res.ok) throw new ObservationError(res.status)
+  if (!res.ok) throw new Error('HTTP ' + res.status)
   const parsed = schema.safeParse(await res.json())
   if (!parsed.success) throw new Error('接口格式待核验')
   return parsed.data
@@ -73,41 +70,36 @@ export function useFeed(route: Ref<Route>) {
           throw new Error('模型或时间窗口不一致')
         return data
       } catch (err) {
-        // A newly registered model can have a plan before its first observer snapshot.
-        if (!(err instanceof ObservationError && err.status === 404))
-          problems.detail = id + ' · ' + message(err)
+        problems.detail = id + ' · ' + message(err)
         return null
       }
     }
-    let result: Registry | null = null
-    let models: (PoolDetail | null)[] = []
     try {
-      if (currentRoute.model) {
-        const [r, m] = await Promise.all([loadRegistry(), loadModel(currentRoute.model)])
-        result = r
-        models = [m]
-      } else {
-        result = await loadRegistry()
-        if (seq !== turn) return
-        if (result && ['ledger', 'pressure', 'infrastructure'].includes(currentRoute.section))
-          models = await Promise.all(result.models.filter(hasNative).map((m) => loadModel(m.model)))
+      const result = await loadRegistry()
+      if (seq !== turn) return
+      if (!result) {
+        errors.value = problems
+        return
       }
+      const model = currentRoute.model
+      const registered = model && [...result.models, ...(result.archived_models ?? [])].some(m => m.model === model)
+      // The authoritative catalog and its read-only observer projection can become visible at different times.
+      let models: (PoolDetail | null)[] = []
+      if (model && registered) models = [await loadModel(model)]
+      else if (['ledger', 'pressure', 'infrastructure'].includes(currentRoute.section))
+        models = await Promise.all(result.models.filter(hasNative).map(m => loadModel(m.model)))
       if (seq !== turn) return
       errors.value = problems
       // Publish related windows together. A partial refresh cannot mix native facts from two timeframes.
-      if (!result) return
-      const registered =
-        currentRoute.model &&
-        [...result.models, ...(result.archived_models ?? [])].some((m) => m.model === currentRoute.model)
-      if (models.some((m) => !m) && (!currentRoute.model || registered)) {
+      if (models.some(m => !m)) {
         if (!registry.value) {
           registry.value = result
           configureMerchantColors(result.global?.colors)
         }
         return
       }
-      if (currentRoute.model && !registered) errors.value.detail = ''
       const next = new Map(details.value)
+      if (model && !registered) next.delete(model)
       for (const m of models) {
         if (m) next.set(m.model, m)
       }

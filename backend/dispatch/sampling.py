@@ -361,9 +361,14 @@ def collect(state, folder, pool, native, buyer, now, quota, window, limit):
         model=pool.model, protocol=pool.protocol, group_id=pool.group_id, policy_channel_id=pool.channel_id
     )
     members = list(pool.accounts.values())
-    tokens = {str(r["supplier_id"]): r["token_id"] for r in members if "token_id" in r}
+    tokens = {str(r["account_id"]): r["token_id"] for r in members if "token_id" in r}
     inventory = dict(
-        version=1, accounts=members, verified_at=pool.verified_at, allow_unknown_tokens=True, **context
+        version=1,
+        accounts=members,
+        verified_at=pool.verified_at,
+        allow_unknown_tokens=True,
+        tokens_by_account=True,
+        **context,
     )
     end = now.replace(microsecond=0) - timedelta(seconds=15)
     cutoff = end - timedelta(hours=window)

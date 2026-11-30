@@ -376,3 +376,42 @@ class ExposureTests(unittest.TestCase):
         inaccessible = worker.run(True, "superseding", plan)
         self.assertEqual(inaccessible["reason"], "binding_unverified")
         self.assertNotEqual(inaccessible["applied_plan_id"], "superseding")
+
+    def test_legacy_unfinished_orders_are_reserved_and_resume_with_the_original_receipt(self):
+        from dispatch.procurement import spot_a6, store
+        worker, docs = self.legacy()
+        temp = worker.legacy_root / "private" / "procurement"
+        pending = {}
+        for sid in (3, 4):
+            candidate = {k: self.api.offers[sid][k] for k in native_pool.IDENTITY}
+            item = spot_a6.new_item(self.model, candidate)
+            started = int(time.time()) - (100 if sid == 3 else 100000)
+            tx = {"id": (str(sid) * 48), "model": self.model, "item": item, "candidate": candidate,
+                  "token_id": None, "attempted_at": started}
+            pending[str(sid)] = tx
+            if sid == 3:
+                self.api.add(77, {**item, "created_time": started})
+        store.write(temp / "continuous-enrollments.json", {"version":1, "model":self.model, "profile":"continuous",
+                    "group_id":worker.gid,"channel_id":worker.cid,"owner":OWNER,"pending":pending})
+        before = len(self.api.receipts)
+        report = worker.run(True, "takeover", self.plan)
+        self.assertEqual(report["applied_plan_id"], "takeover", report)
+        self.assertEqual(len(self.api.receipts), before)
+        inherited = worker.record["bindings"]
+        self.assertEqual(inherited["3:30:300"]["token_id"], 77)
+        self.assertEqual(inherited["4:40:400"]["id"], "4"*48)
+        def substitute(sid):
+            plan = copy.deepcopy(self.plan)
+            old = plan["accounts"][1]
+            off = self.api.offers[sid]
+            old.update({k: off[k] for k in native_pool.IDENTITY}, domain=str(sid),
+                       price_micros={k:off[k] for k in a6_bind.PRICE_FIELDS})
+            plan["failovers"] = {"1":{"weights":{str(sid):1}},str(sid):{"weights":{"1":1}}}
+            return plan
+        resumed = worker.run(True, "include-old-order", substitute(3))
+        self.assertEqual(resumed["applied_plan_id"], "include-old-order", resumed)
+        self.assertEqual(len(self.api.receipts), before)
+        self.assertEqual(self.api.pins[77]["supplier_id"], 3)
+        expired = worker.run(True, "expired-uncertain-order", substitute(4))
+        self.assertNotEqual(expired["applied_plan_id"], "expired-uncertain-order")
+        self.assertEqual(len(self.api.receipts), before)

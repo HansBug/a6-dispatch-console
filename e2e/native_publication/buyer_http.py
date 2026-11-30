@@ -8,7 +8,6 @@ from urllib.parse import parse_qs, urlsplit
 
 from catalog import credential
 
-
 PRICES = {"input_price_micros": 95000, "output_price_micros": 600000, "cache_read_price_micros": 4000,
           "cache_write_price_micros": 90000, "per_request_price_micros": 0}
 TERMS = {"pricing_currency": "USD", "charge_type": "per_token", "pricing_unit": "per_1m_tokens"}

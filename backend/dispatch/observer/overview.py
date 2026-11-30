@@ -143,14 +143,17 @@ class Overview:
         except DATA_ERRORS:
             scope = {}
             sources["inventory"] = availability("unavailable")
-        scope, snapshot, counters, sources["native"] = native_snapshot(self.read_native, scope, now, self.pool)
+        inventory = scope
+        scope, snapshot, counters, sources["native"] = native_snapshot(self.read_native, inventory, now, self.pool)
         now = datetime.now(UTC)
         route, roles = routing_view(self.state, scope, snapshot, sources["native"], now, sources, self.pool)
         sellers = {str(r["supplier_id"]) for r in scope.values()}
         history, route["last_feasible"], sources["history"] = history_view(self.state, sellers, now, hours, self.pool)
         scores, sources["scores"] = score_view(self.state, scope, route, now, self.pool)
+        # An atomically sampled ledger retains retired accounts after the channel switches to a new listing.
+        ledger_bindings = {**scope, **inventory}
         stats, edge, bills, requests = telemetry_view(
-            self.ledger_state, scope, now, hours, sources, self.pool, allow_legacy=self.legacy_root
+            self.ledger_state, ledger_bindings, now, hours, sources, self.pool, allow_legacy=self.legacy_root
         )
         policy = document(self.state / "pilot-policy.json")
         report = document(self.state / "status.json")
@@ -223,8 +226,8 @@ class Overview:
             )
             row.update(
                 activity(
-                    None if edge is None else [e for e in edge if e["account_id"] == aid],
-                    None if bills is None else [r for r in bills if r["account_id"] == aid],
+                    None if edge is None else [e for e in edge if all(e[k] == binding[k] for k in BINDING)],
+                    None if bills is None else [r for r in bills if all(r[k] == binding[k] for k in BINDING)],
                 )
             )
             row["new_count"] = row["new_attempts"]

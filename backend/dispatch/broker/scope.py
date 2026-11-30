@@ -98,7 +98,8 @@ def read_pool(path, *, legacy=False):
             if k in row:
                 member[k] = row[k]
         accounts[member["account_id"]] = member
-    for k in (*IDENTITY, "token_id"):
+    unique = (*IDENTITY, "token_id") if legacy else ("account_id", "token_id")
+    for k in unique:
         values = [r[k] for r in rows if r.get(k) is not None]
         rc.need(len(set(values)) == len(values), "duplicate registered identity")
     return Pool(

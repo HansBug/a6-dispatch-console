@@ -9,8 +9,14 @@ from .models import User
 
 
 def get_db(request: Request):
-    with request.app.state.runtime.db() as db:
+    runtime = request.app.state.runtime
+    with runtime.db() as db:
         yield db
+        publish = db.info.get("publish_catalog", False)
+    # A committed registration must be visible to the observer before the browser
+    # follows its creation response to /api/model. BackgroundTasks run after send.
+    if publish:
+        runtime.request_publish()
 
 
 DB = Annotated[Session, Depends(get_db, scope="function")]

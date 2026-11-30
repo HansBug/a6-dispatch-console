@@ -60,15 +60,26 @@ def allocate(snap, policy, events, previous, expires_at):
     optimize.validate(p)
     if previous and (previous.get("model") != snap["model"] or previous.get("protocol") != p["protocol"]):
         previous = None
-    # Here schedulable means the market contract may be procured. Native IDs are supplied only by publication.
-    identities = [
-        dict(
-            model=snap["model"],
-            schedulable=True,
-            **{k: row[k] for k in ("supplier_id", "channel_id", "listing_id")},
-        )
-        for row in snap["items"]
-    ]
+    # Public tuples may be procured. Only a unique observed account/token pair can prove native capacity.
+    bindings = {}
+    for row in snap["items"]:
+        sid, cid, lid = (row[k] for k in ("supplier_id", "channel_id", "listing_id"))
+        binding = {
+            "model": snap["model"],
+            "supplier_id": sid,
+            "channel_id": cid,
+            "listing_id": lid,
+            "schedulable": True,
+        }
+        proven = {
+            (r["account_id"], r["token_id"])
+            for r in events.get((cid, lid, sid), [])
+            if r.get("verified_receipt") and r.get("source") == "sub2_native"
+        }
+        if len(proven) == 1:
+            binding["account_id"], binding["token_id"] = proven.pop()
+        bindings[lid] = binding
+    identities = list(bindings.values())
     continuity = dict(p, continuity_first=True)
     scores, grid = optimize.summarize(snap, continuity, events, identities, audit=True, workload=workload)
     candidates = roster(scores, p)
@@ -99,10 +110,14 @@ def allocate(snap, policy, events, previous, expires_at):
                 snap, continuity, events, identities, audit=True, workload=workload
             )
             candidates = roster(scores, p)
-        members = [dict(r, schedulable=True) for r in candidates]
+        members = [bindings[r["listing_id"]] for r in candidates]
         plan, _ = adaptive_allocation.fixed_plan(
             snap, continuity, events, members, grid, previous, trace=trace
         )
+        plan["draining_accounts"] = [
+            {k: row[k] for k in ("model", "supplier_id", "channel_id", "listing_id")}
+            for row in plan["draining_accounts"]
+        ]
         if plan["feasible"]:
             used = {r["supplier_id"] for r in plan["accounts"] if r["share"] > 0}
             for scenario in plan["failovers"].values():

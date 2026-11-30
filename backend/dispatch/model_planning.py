@@ -12,8 +12,6 @@ from dispatch.portfolio.samples import read_samples
 from dispatch.portfolio.source import Collector
 from dispatch.procurement.planning import complete
 
-BASE = Path(__file__).resolve().parent
-
 
 def compute_model_plan(model, protocol, *, state_root=None, previous=None, ttl_seconds=900):
     def error(reason):

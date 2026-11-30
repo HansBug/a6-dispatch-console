@@ -87,6 +87,12 @@ const valid = computed(
     verified.value.model === form.value.model.trim() &&
     (form.value.protocol === 'auto' || verified.value.protocol === form.value.protocol),
 )
+watch([() => form.value.model, () => form.value.protocol], () => {
+  if (verified.value && !valid.value) {
+    if (form.value.vendor === verified.value.vendor) form.value.vendor = 'other'
+    verified.value = null
+  }
+})
 const registered = computed(() => directory.value?.models ?? [])
 const vendors = computed(() => directory.value?.vendors ?? [])
 function values(row: ModelRow): Form {
@@ -126,6 +132,7 @@ async function validate() {
     const result = await control('workspace/models/validate', 'POST', { model, ...(protocol === 'auto' ? {} : {protocol}) }, evidenceSchema)
     if (result.model !== model || (protocol !== 'auto' && result.protocol !== protocol))
       throw new Error('核验结果与表单型号或协议不一致。')
+    if (form.value.model.trim() !== model || form.value.protocol !== protocol) return
     verified.value = result
     if (result.vendor && vendors.value.some((v) => v.key === result.vendor)) form.value.vendor = result.vendor
   } catch (e) {

@@ -58,6 +58,8 @@ def read_samples(state_root, model, protocol, end, hours):
                 or row.get("upstream_attempted") is False
                 or row.get("fault_scope") in EXTERNAL_FAULTS
                 or row.get("http_status") in (401, 403)
+                or not row.get("fault_scope")
+                and row.get("http_status") in (400, 404, 405, 409, 413, 422)
             ):
                 continue
             try:

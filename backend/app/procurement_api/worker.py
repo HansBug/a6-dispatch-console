@@ -11,7 +11,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import sessionmaker
 
 from app.db import build_engine
-from .models import Exposure, ProcurementState
+from .models import Exposure, PlanAttempt, ProcurementState
 from .service import (PublicationJob, claim_plan, claim_publication, complete_plan,
                       complete_publication, current_publication)
 
@@ -139,7 +139,8 @@ def main():
         if args.check:
             with sessions.begin() as db:
                 db.execute(select(ProcurementState.model).limit(1))
-                db.execute(select(Exposure.model).limit(1))
+                db.execute(select(Exposure.opening_attempted).limit(1))
+                db.execute(select(PlanAttempt.id).limit(1))
             return
         options = {"plan_timeout": _seconds("A6_PLAN_TIMEOUT_SECONDS", 120, 3600),
                    "publication_timeout": _seconds("A6_EXPOSURE_TIMEOUT_SECONDS", 180, 3600)}
