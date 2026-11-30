@@ -9,6 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
+from batch_recovery import exercise_batch_recovery
 from buyer_http import BuyerFixture
 from catalog import CHAT, LEGACY, MESSAGES, RESPONSES
 from cooldown import exercise_cooldown
@@ -197,6 +198,7 @@ def exercise(probe, fixture):
     probe.results["incumbent_publication_during_issuance_cooldown"] = exercise_cooldown(
         probe, fixture
     )
+    probe.results["legacy_invalid_batch_recovery"] = exercise_batch_recovery(probe, fixture.access)
     return probe.report()
 
 

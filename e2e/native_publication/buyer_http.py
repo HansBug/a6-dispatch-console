@@ -33,12 +33,11 @@ TERMS = {
 }
 
 
-class IssuanceCooldown(Exception):
-    """A new buyer key is temporarily unavailable for this supplier."""
-
-
-class InvalidTokenBatch(Exception):
-    """The batch contains fields outside A6's public token creation contract."""
+class BuyerHTTPError(Exception):
+    def __init__(self, status, code):
+        super().__init__(code)
+        self.status = status
+        self.code = code
 
 
 class BuyerFixture:
@@ -87,12 +86,8 @@ class BuyerFixture:
                         self.command, parsed.path, query, body, self.headers
                     )
                     code, data = 200, {"success": True, "data": result}
-                except IssuanceCooldown as exc:
-                    code, data = 429, {"success": False, "code": "fixture_issuance_cooldown"}
-                    owner.issuance_refusals.setdefault(exc.args[0], []).append(code)
-                except InvalidTokenBatch:
-                    code, data = 400, {"success": False, "code": "token_batch_invalid"}
-                    owner.invalid_token_batches += 1
+                except BuyerHTTPError as exc:
+                    code, data = exc.status, {"success": False, "code": exc.code}
                 except (AssertionError, ValueError, KeyError, IndexError):
                     code, data = (
                         400,
@@ -146,7 +141,8 @@ class BuyerFixture:
                 not isinstance(item, dict) or not item.keys() <= BATCH_TOKEN_FIELDS
                 for item in items
             ):
-                raise InvalidTokenBatch
+                self.invalid_token_batches += 1
+                raise BuyerHTTPError(400, "token_batch_invalid")
             (item,) = items
             sid = int(item["name"].rsplit("-s", 1)[1])
             self.issuance_attempts.setdefault(sid, []).append(key)
@@ -164,7 +160,8 @@ class BuyerFixture:
                     submitted, release = self.issuance_barriers[sid]
                     submitted.set()
                     assert release.wait(20), "fixture did not release the pending issuance"
-                    raise IssuanceCooldown(sid)
+                    self.issuance_refusals.setdefault(sid, []).append(429)
+                    raise BuyerHTTPError(429, "fixture_issuance_cooldown")
                 tid = 50000 + sid
                 assert tid not in self.tokens
                 self.tokens[tid] = {

@@ -23,8 +23,15 @@ RECEIPT_WINDOW = (
 )  # Documented default. An uncertain retry always needs an explicit flag.
 
 BATCH_FIELDS = {
-    "name", "remain_quota", "unlimited_quota", "expired_time", "model_limits_enabled", "model_limits",
-    "allow_ips", "group", "cross_group_retry",
+    "name",
+    "remain_quota",
+    "unlimited_quota",
+    "expired_time",
+    "model_limits_enabled",
+    "model_limits",
+    "allow_ips",
+    "group",
+    "cross_group_retry",
 }
 
 
@@ -44,18 +51,29 @@ def submit_batch(api, items, state, key, save):
     legacy = version == 1 and any("routing_allow_fallback" in item for item in items)
     previous = {"tokens": [{k: v for k, v in item.items() if k != "supplier_id"} for item in items]}
     approved = {"tokens": [{k: v for k, v in item.items() if k in BATCH_FIELDS} for item in items]}
-    fingerprint = hashlib.sha256(json.dumps(previous, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    fingerprint = hashlib.sha256(
+        json.dumps(previous, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
     correction = state.get("corrected_batch")
     at = correction["attempted_at"] if correction else first
     if type(at) is not int or not 0 <= time.time() - at < RECEIPT_WINDOW:
         raise Blocked("A6 issuance receipt expired; reconcile the exact token name")
     rejection = state.get("batch_rejection")
     if correction or rejection:
-        if not (legacy and rejection and rejection.get("key") == key and rejection.get("body_sha256") == fingerprint
-                and rejection.get("http_status") == 400 and rejection.get("code") == "token_batch_invalid"):
+        if not (
+            legacy
+            and rejection
+            and rejection.get("key") == key
+            and rejection.get("body_sha256") == fingerprint
+            and rejection.get("http_status") == 400
+            and rejection.get("code") == "token_batch_invalid"
+        ):
             raise Blocked("corrected batch lacks the exact original rejection")
-        if correction and (not isinstance(correction.get("key"), str) or correction["key"] == key
-                           or not re.fullmatch(r"[0-9a-f]{48}", correction["key"])):
+        if correction and (
+            not isinstance(correction.get("key"), str)
+            or correction["key"] == key
+            or not re.fullmatch(r"[0-9a-f]{48}", correction["key"])
+        ):
             raise Blocked("invalid corrected batch identity")
         if correction is None:
             if search_names(api, items):
@@ -70,8 +88,14 @@ def submit_batch(api, items, state, key, save):
     except APIError as exc:
         # An unknown outcome or an expired receipt never permits a new idempotency key.
         if legacy and not correction and exc.http_status == 400 and exc.code == "token_batch_invalid":
-            state["batch_rejection"] = {"key": key, "body_sha256": fingerprint, "http_status": 400, "phase": "token_issue",
-                                        "code": exc.code, "observed_at": int(time.time())}
+            state["batch_rejection"] = {
+                "key": key,
+                "body_sha256": fingerprint,
+                "http_status": 400,
+                "phase": "token_issue",
+                "code": exc.code,
+                "observed_at": int(time.time()),
+            }
             save()
         raise
 
