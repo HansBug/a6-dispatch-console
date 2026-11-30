@@ -11,3 +11,7 @@ e2e/native_publication/run.sh ../sub2api your-local-gateway:tag > publication-re
 The test opens a dedicated group for each of Responses, Chat Completions and Messages, verifies the committed weights against independent fresh sessions, closes each group, and reopens it with revised weights. It checks that replay preserves the group, channel, account, token and pin identities. A client sees the original model and protocol through JSON and streaming responses. Each closed request must return 503 before it reaches the supplier.
 
 The report joins supplier deliveries to the gateway's native audit records, PostgreSQL usage and billing deductions, and the synthetic buyer's balance. Test token prices are set separately through the native admin API so the expected bill can be calculated independently. The script removes its own containers, volumes and network on exit.
+
+The legacy handoff case seeds an existing Responses generation, reads its active channel in observation mode, then transfers that same group and verifies the original supplier tokens, pins, native account IDs and operator concurrency settings. It makes one downstream purchase and verifies the inherited group can subsequently close.
+
+To exercise an older gateway image, append `incompatible` to the command. The negative fixture submits enable and close intents for each protocol. It requires the worker to detect the missing runtime capability on the protected group detail endpoint and verifies zero native registrations, buyer tokens, upstream requests, billing deductions and audit rows.
