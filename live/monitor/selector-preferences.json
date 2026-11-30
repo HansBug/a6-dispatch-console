@@ -1,0 +1,8 @@
+{
+  "market_cache_reusable_fraction": 0.35,
+  "market_cache_prior_weight": 1.0,
+  "cache_prior_input_tokens": 65536,
+  "latency_prior_streams": 20,
+  "latency_value_usd_per_second": 0.01,
+  "compare_selector_scenarios": true
+}

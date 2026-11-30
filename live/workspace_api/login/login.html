@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#1b2638">
+    <title>登录工作区 · A6 调度台</title>
+    <link rel="stylesheet" href="/login.css">
+    <script src="/login.js" defer></script>
+  </head>
+  <body>
+    <main>
+      <div class="brand"><span aria-hidden="true">A6</span> 调度台</div>
+      <h1>登录工作区</h1>
+      <p>使用工作区账号查看调度、行情和采购记录。</p>
+      <form method="post" action="/api/session/login">
+        <label for="username">用户名</label>
+        <input id="username" name="username" autocomplete="username" autocapitalize="none"
+               spellcheck="false" maxlength="48" required autofocus>
+        <label for="password">密码</label>
+        <input id="password" name="password" type="password" autocomplete="current-password" maxlength="128" required>
+        <p class="error" role="alert" id="error" hidden></p>
+        <button type="submit">登录</button>
+      </form>
+      <noscript>请启用 JavaScript 后登录。</noscript>
+    </main>
+  </body>
+</html>

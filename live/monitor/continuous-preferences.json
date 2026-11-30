@@ -1,0 +1,13 @@
+{
+  "continuity_first": true,
+  "minimum_market_cache_index": 0,
+  "market_cache_reusable_fraction": 0.35,
+  "market_cache_prior_weight": 1.0,
+  "cache_prior_input_tokens": 65536,
+  "latency_prior_streams": 20,
+  "workload_prior_input_tokens": 1024,
+  "workload_prior_output_tokens": 256,
+  "workload_prior_requests": 4,
+  "request_latency_value_usd_per_second": 1e-05,
+  "compare_selector_scenarios": true
+}

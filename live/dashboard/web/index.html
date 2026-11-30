@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="theme-color" content="#1b2638" />
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%231b2638'/%3E%3Cpath d='M6 21h5v5H6zm8-8h5v13h-5zm8-7h5v20h-5z' fill='%23b7a7ff'/%3E%3C/svg%3E" />
+    <title>A6 调度台 · Sub2API</title>
+    <style>
+      .workspace-boot {
+        min-height: 86vh;
+        display: grid;
+        place-content: center;
+        justify-items: center;
+        gap: 12px;
+        color: #526077;
+        font: 14px/1.5 system-ui, 'Noto Sans CJK SC', sans-serif;
+      }
+      .workspace-boot-status { display: flex; align-items: center; gap: 10px; }
+      .workspace-boot-spinner {
+        width: 20px;
+        height: 20px;
+        border: 2px solid #e2e4ee;
+        border-top-color: #7767aa;
+        border-radius: 50%;
+        animation: workspace-boot-turn 0.85s linear infinite;
+      }
+      .workspace-boot-reload {
+        color: #655693;
+        visibility: hidden;
+        animation: workspace-boot-retry 0s 12s forwards;
+      }
+      @keyframes workspace-boot-turn { to { transform: rotate(360deg); } }
+      @keyframes workspace-boot-retry { to { visibility: visible; } }
+      @media (prefers-reduced-motion: reduce) {
+        .workspace-boot-spinner { animation: none; }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="app">
+      <div class="workspace-boot">
+        <div class="workspace-boot-status" role="status" aria-busy="true">
+          <span class="workspace-boot-spinner" aria-hidden="true"></span>正在打开调度工作台…
+        </div>
+        <a class="workspace-boot-reload" href="">重新加载此页</a>
+      </div>
+    </div>
+    <noscript>请启用 JavaScript 以查看调度工作台。</noscript>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

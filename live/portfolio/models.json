@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "interval_seconds": 300,
+  "ttl_seconds": 900,
+  "request_gap_seconds": 0.45,
+  "max_http_concurrency": 3,
+  "models": [
+    {
+      "model": "example-model",
+      "display_name": "Example Model",
+      "protocol": "responses",
+      "mode": "active",
+      "vendor": "other",
+      "group_id": 1,
+      "channel_id": 1
+    }
+  ]
+}

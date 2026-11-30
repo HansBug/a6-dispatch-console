@@ -1,0 +1,32 @@
+{
+  "model": "example-model",
+  "protocol": "responses",
+  "target_success": 0.95,
+  "merchant_cap": 0.35,
+  "minimum_badge": "bronze",
+  "tier_share_floors": {
+    "silver": 0.25
+  },
+  "max_market_median_ttft_ms": 9000,
+  "local_first_token_limit_ms": 15000,
+  "minimum_market_cache_index": 0.35,
+  "minimum_samples_per_4h": 20,
+  "max_last_success_age_hours": 4,
+  "observed_traffic_fraction": 0.2,
+  "forecast_attempts_per_hour": 60,
+  "max_accounts": 12,
+  "require_n_minus_one": true,
+  "input_million": 1,
+  "output_million": 0.25,
+  "cache_write_fraction": 0,
+  "unmeasured_cached_token_fraction": 0,
+  "failure_charge_fraction": 0.25,
+  "local_prior_attempts": 20,
+  "local_minimum_observations": 20,
+  "local_window_hours": 24,
+  "require_local_qualification": false,
+  "hard_local_floor": 0.8,
+  "replan_minimum_saving": 0.02,
+  "channel_capacity_per_hour": {},
+  "failure_domain_by_supplier": {}
+}
