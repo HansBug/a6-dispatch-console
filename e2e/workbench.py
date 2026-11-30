@@ -5,11 +5,11 @@ import hashlib
 import json
 import math
 import os
-import re
 import secrets
 import subprocess
 import time
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -116,8 +116,10 @@ def expect_allocation(page, run_shares):
         row = table.get_by_role("row").filter(has_text=f"Fixture merchant {supplier}")
         expect(row).to_have_count(1)
         share_cell = row.get_by_role("cell").nth(1)
-        match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)\s*%", share_cell.inner_text().strip())
-        assert match and abs(float(match[1]) - 100 * fraction) <= .51, (supplier, fraction, share_cell.inner_text())
+        percent = (Decimal(str(fraction)) * 100).quantize(Decimal(".01"), rounding=ROUND_HALF_UP)
+        displayed = format(percent, "f").rstrip("0").rstrip(".")
+        # A revisited model can render its cached plan while Vue fetches the newly committed revision.
+        expect(share_cell).to_have_text(f"{displayed}%", timeout=30000)
 
 
 def recalculate(page, base, model, previous_id):
