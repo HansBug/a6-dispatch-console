@@ -49,6 +49,7 @@ class Pool:
     verified_at: str | None
     revision: str | None
     effective: bool | None = None
+    legacy_accounts: frozenset[int] = frozenset()
 
     @property
     def platform(self):
@@ -111,6 +112,7 @@ def read_pool(path, *, legacy=False):
         doc.get("verified_at"),
         doc.get("applied_revision"),
         doc.get("effective"),
+        frozenset(accounts) if legacy else frozenset(),
     )
 
 
@@ -126,12 +128,27 @@ def read_scopes(state, directory=None, *, include_legacy=True):
             pools.append(read_pool(p))
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             continue
-    if include_legacy and model_hash(ACTIVE_MODEL) + ".json" not in {p.name for p in files}:
-        p = state / "procurement-scope/owned.json"
+    primary = next((p for p in pools if p.model == ACTIVE_MODEL), None)
+    if primary or include_legacy:
         try:
-            pools.append(read_pool(p, legacy=True))
+            legacy = read_pool(state / "procurement-scope/owned.json", legacy=True)
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
-            pass
+            legacy = None
+        if (
+            legacy
+            and primary
+            and (primary.protocol, primary.group_id, primary.channel_id)
+            == (legacy.protocol, legacy.group_id, legacy.channel_id)
+        ):
+            # The old owner file binds the retired per-merchant alias to these exact account/listing IDs.
+            # Newly enrolled accounts in the same native group do not inherit this permission.
+            primary.legacy_accounts = frozenset(
+                aid
+                for aid, bound in primary.accounts.items()
+                if aid in legacy.accounts and all(bound[k] == legacy.accounts[aid][k] for k in IDENTITY)
+            )
+        elif legacy and include_legacy and model_hash(ACTIVE_MODEL) + ".json" not in {p.name for p in files}:
+            pools.append(legacy)
     owners = {}
     collisions = set()
     for pool in pools:
@@ -145,23 +162,27 @@ def read_scopes(state, directory=None, *, include_legacy=True):
     return {p.model: p for p in pools if p.model not in collisions}
 
 
-def usage_in_pool(row, pool, *, legacy_alias=False):
+def usage_in_pool(row, pool):
     binding = pool.accounts.get(row.get("account_id"))
     if not binding or type(row.get("account_id")) is not int:
         return False
     expected = pool.model
     requested = row.get("model")
-    if legacy_alias:
-        names = (expected, f"a6-s{binding['supplier_id']}-{expected}")
-    else:
-        names = (expected,)
+    canonical = requested == expected and row.get("requested_model", requested) == expected
+    alias = f"a6-s{binding['supplier_id']}-{expected}"
+    historical = (
+        row["account_id"] in pool.legacy_accounts
+        and requested == alias
+        and row.get("requested_model", requested) == alias
+        and row.get("upstream_model") == expected
+        and row.get("upstream_response_model") in (None, "", expected)
+    )
     return (
         type(row.get("group_id")) is int
         and row["group_id"] == pool.group_id
         and type(row.get("channel_id")) is int
         and row["channel_id"] == pool.channel_id
-        and requested in names
-        and row.get("requested_model", requested) in names
+        and (canonical or historical)
         and row.get("upstream_model") in (None, "", expected)
         and row.get("upstream_model_mismatch") is not True
         and row.get("inbound_endpoint") == ENDPOINTS[pool.protocol]

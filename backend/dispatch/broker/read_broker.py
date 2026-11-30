@@ -360,13 +360,12 @@ def projection(resource, data, pool, page, query):
         projected = []
         for item in items:
             rc.need(
-                item.get("account_id") == aid
-                and usage_in_pool(item, pool, legacy_alias=pool.verified_at is None),
+                item.get("account_id") == aid and usage_in_pool(item, pool),
                 "usage outside registered model or account",
             )
             projected.append(
                 fields(
-                    item,
+                    dict(item, model=pool.model),
                     (
                         "id",
                         "group_id",

@@ -49,3 +49,15 @@ docker compose -f compose.yaml -f deploy/observer.compose.yaml -f deploy/exposur
 ```
 
 从历史单模型控制器升级时，先在数据副本上验证原 group/channel/account、会话和数据库迁移，用原状态目录完成独占写入权交接。保留工作台和网关数据库、Redis、采购日志、密钥与当前镜像以便恢复。[部署工作台](workspace.md) · [读取与采样部署](../deploy/observer.compose.yaml) · [发布部署](../deploy/exposure.compose.yaml)
+
+已有固定 Responses 组的实例可以额外为 `collector` 配置下面的挂载。`A6_APP_ROOT` 指向当前运行实例的数据根目录。先停止旧采购写进程并保留其原始状态文件；新发布器通过同一组文件锁核对旧账号、商户、密钥、在途签发和渠道版本，写入所有者记录。首次安装可直接使用上面的常规发布流程。[历史采购交接](../backend/dispatch/exposure/legacy.py)
+
+```yaml
+services:
+  collector:
+    environment:
+      A6_EXPOSURE_LEGACY_ROOT: /run/a6-legacy
+    volumes:
+      - ${A6_APP_ROOT}/state:/run/a6-legacy/state
+      - ${A6_APP_ROOT}/private/procurement:/run/a6-legacy/private/procurement:ro
+```

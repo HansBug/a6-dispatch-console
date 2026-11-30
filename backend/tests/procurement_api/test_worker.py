@@ -1,3 +1,4 @@
+import logging
 import time
 
 import pytest
@@ -18,11 +19,12 @@ def test_worker_deadline_terminates_the_external_operation():
     assert time.monotonic() - start < 5
 
 
-def test_worker_persists_failure_then_publishes_only_a_fresh_acknowledged_plan(sessions):
+def test_worker_persists_failure_then_publishes_only_a_fresh_acknowledged_plan(sessions, caplog):
     from app.procurement_api.worker import run_one
     from app.procurement_api.service import allocation_for, set_exposure
     from .test_queue import make_due
 
+    caplog.set_level(logging.INFO, logger='a6.procurement')
     with sessions.begin() as db:
         doc = register(db)
         set_exposure(db, "new-model", True, doc["exposure"]["version"])
@@ -51,6 +53,25 @@ def test_worker_persists_failure_then_publishes_only_a_fresh_acknowledged_plan(s
         live = allocation_for(db, "new-model")
         assert live["exposure"]["effective"] and live["exposure"]["applied_plan_id"] == ready["latest"]["id"]
     assert not run_one(sessions)
+    assert f"model=new-model plan_id={ready['latest']['id']} status=ready" in caplog.text
+    assert f"model=new-model plan_id={ready['latest']['id']} status=on" in caplog.text
+    assert 'auth-token-canary' not in caplog.text
+
+
+def test_worker_keeps_the_runtime_capability_failure_visible_to_the_operator(sessions):
+    from app.procurement_api.service import allocation_for, set_exposure
+    from app.procurement_api.worker import run_one
+
+    with sessions.begin() as db:
+        doc = register(db)
+        set_exposure(db, 'new-model', True, doc['exposure']['version'])
+    assert run_one(sessions, calculate=success)
+    assert run_one(sessions, publish=lambda job: {'status': 'pending', 'effective': None,
+                                                'reason': 'incompatible_gateway'})
+    with sessions.begin() as db:
+        exposure = allocation_for(db, 'new-model')['exposure']
+        assert exposure['reason'] == 'incompatible_gateway'
+        assert exposure['effective'] is None and exposure['status'] == 'error'
 
 
 def test_deployed_worker_commands_use_pg_queue_and_preserve_provider_failure(workspace_db, tmp_path, monkeypatch):

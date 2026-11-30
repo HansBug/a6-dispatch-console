@@ -16,7 +16,7 @@ from pathlib import Path
 
 import httpx
 
-from dispatch import a6_bind, billing_join as bj, native_ops, reconcile as rc
+from dispatch import a6_bind, billing_join as bj, reconcile as rc
 from dispatch.broker.scope import (
     ENDPOINTS,
     IDENTITY,
@@ -242,7 +242,7 @@ def native_usage(admin, pool, start, end, limit):
             previous = when
             seen.add(i)
             if start <= when < end and usage_in_pool(row, pool):
-                rows.append(row)
+                rows.append(dict(row, model=pool.model))
         if len(seen) == count or (previous and previous < start):
             return rows
     raise ValueError("native usage page limit reached")
@@ -367,6 +367,81 @@ def preserve_bill(current, previous):
         current[k] = dict(before, last_read_status=now["status"])
 
 
+def restore_legacy_outcomes(state, pool, events, cutoff, end):
+    """Keep pre-migration edge measurements when independently linked to the same paid native request."""
+    if not pool.legacy_accounts or not (state / "enriched.jsonl").is_file():
+        return
+
+    def receipt_key(row):
+        account = pool.accounts.get(row.get("account_id"))
+        info = row.get("billing_join") or {}
+        if (
+            row.get("model") != pool.model
+            or row.get("protocol", "responses") != "responses"
+            or row.get("group_id", pool.group_id) != pool.group_id
+            or row.get("policy_channel_id", pool.channel_id) != pool.channel_id
+            or row.get("account_id") not in pool.legacy_accounts
+            or not account
+            or not all(row.get(k) == account[k] for k in IDENTITY)
+            or row.get("token_id") != account.get("token_id")
+            or row.get("token_id") != info.get("token_id")
+            or info.get("native_account_id") != row["account_id"]
+            or info.get("status") != "verified"
+            or info.get("actual_channel_id") != account["channel_id"]
+            or info.get("fallback_used") is not False
+            or info.get("settlement") not in ("incremental", "exported_detail")
+            or not re.fullmatch(r"[0-9a-f]{64}", info.get("a6_request_sha256") or "")
+        ):
+            return None
+        return row["account_id"], row["token_id"], info["a6_request_sha256"]
+
+    candidates = defaultdict(list)
+    for event in events.values():
+        if event.get("source") == "sub2api_usage" and (key := receipt_key(event)):
+            candidates[key].append(event)
+    if not candidates:
+        return
+    previous, ambiguous = {}, set()
+    with (state / "enriched.jsonl").open("rb") as handle:
+        for line in handle:
+            old = rc.decode_json(line)
+            if old.get("source") != "legacy_edge" or not cutoff <= rc.instant(old["ts"]) <= end:
+                continue
+            key = receipt_key(old)
+            if key not in candidates:
+                continue
+            if key in previous and previous[key] != old:
+                ambiguous.add(key)
+            previous[key] = old
+    for key, old in previous.items():
+        if len(candidates[key]) != 1 or key in ambiguous:
+            continue
+        (current,) = candidates[key]
+        # Preserve the new normalized request identity and the independently replayed native/A6 billing join.
+        # Only the legacy edge observed this request's terminal outcome and wire timing.
+        for name in (
+            "plan_version",
+            "route_kind",
+            "stream",
+            "http_status",
+            "terminal",
+            "outcome",
+            "ttft_ms",
+            "duration_ms",
+            "upstream_attempted",
+            "input_tokens",
+            "output_tokens",
+            "cached_input_tokens",
+            "cache_creation_input_tokens",
+            "fault_scope",
+            "price_micros",
+            "ts",
+        ):
+            if old.get(name) is not None:
+                current[name] = old[name]
+        current["source"] = "legacy_edge"
+
+
 def collect(state, folder, pool, native, buyer, now, quota, window, limit):
     context = dict(
         model=pool.model, protocol=pool.protocol, group_id=pool.group_id, policy_channel_id=pool.channel_id
@@ -388,6 +463,9 @@ def collect(state, folder, pool, native, buyer, now, quota, window, limit):
     ownership = rc.revision(
         [[r.get(k) for k in (*IDENTITY, "token_id")] for r in sorted(members, key=lambda r: r["account_id"])]
     )
+    if pool.legacy_accounts:
+        # A worker that previously saw canonical rows only must replay the full history once.
+        ownership = rc.revision([ownership, sorted(pool.legacy_accounts)])
     continuing = old.get("binding_revision") == ownership and all(old.get(k) == v for k, v in context.items())
     start = cutoff
     if continuing and old.get("complete_through"):
@@ -599,6 +677,7 @@ def collect(state, folder, pool, native, buyer, now, quota, window, limit):
             info.update(status="a6_request_reused", mismatch=False)
             for k in MONEY:
                 info.pop(k, None)
+    restore_legacy_outcomes(state, pool, events, cutoff, end)
     failures = {r["request_id"]: r for r in read_rows(folder / "health-attempts.jsonl", "ts", cutoff, pool)}
     for error in scoped_failure_rows(inputs, edges, usage or (), inventory, tokens, pool):
         failures[error["request_id"]] = dict(error, **context)

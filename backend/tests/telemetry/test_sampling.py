@@ -468,6 +468,96 @@ class ModelSampling(unittest.TestCase):
         self.assertEqual(self.sample()["status"], "unregistered")
         self.assertFalse(self.out.exists())
 
+    def test_primary_alias_history_backfills_only_original_accounts_with_actual_upstream(self):
+        from dispatch.broker import scope as ownership
+
+        self.scope.update(protocol="responses", native_protocol="responses")
+        added = dict(self.member, account_id=32, supplier_id=42, listing_id=52, channel_id=62, token_id=72)
+        self.scope["accounts"].append(added)
+        self.write_scope()
+        original = self.now - timedelta(hours=2)
+        alias = "a6-s41-" + self.model
+        lost = dict(
+            self.usage,
+            model=alias,
+            upstream_model=self.model,
+            created_at=stamp(original),
+            inbound_endpoint="/v1/responses",
+            upstream_endpoint="/v1/responses",
+        )
+        canonical = dict(
+            lost, id=102, model=self.model, request_id="client:current", upstream_request_id="new"
+        )
+
+        def rejected(i, **fields):
+            return dict(lost, id=i, request_id=f"client:bad{i}", upstream_request_id=f"bad{i}") | fields
+
+        self.native.usage = [
+            canonical,
+            lost,
+            rejected(201, model="a6-s42-" + self.model),
+            rejected(202, account_id=32, model="a6-s42-" + self.model),
+            rejected(203, upstream_model=None),
+            rejected(204, upstream_response_model="other"),
+            rejected(205, group_id=88),
+            rejected(206, channel_id=99),
+            rejected(207, requested_model="other"),
+            rejected(208, inbound_endpoint="/v1/messages"),
+            rejected(209, upstream_endpoint="/v1/messages"),
+        ]
+        self.buyer.items[71] = [
+            dict(self.bill, created_at=int(original.timestamp())),
+            dict(self.bill, id=302, created_at=int(original.timestamp()), request_id="new"),
+        ]
+        history = dict(
+            self.event,
+            source="legacy_edge",
+            request_id=digest("old-edge-id"),
+            token_id=71,
+            ts=stamp(original),
+            ttft_ms=77,
+            outcome="success",
+        )
+        for k in ("group_id", "protocol", "policy_channel_id", "native_client_request_id"):
+            history.pop(k)
+        history["billing_join"] = dict(
+            status="verified",
+            count_attempt=True,
+            settlement="incremental",
+            token_id=71,
+            native_account_id=31,
+            actual_channel_id=61,
+            fallback_used=False,
+            a6_request_sha256=digest("provider-req"),
+        )
+        save_lines(self.state / "enriched.jsonl", [history])
+        with patch.multiple(ownership, ACTIVE_MODEL=self.model, GROUP_ID=9, CHANNEL_ID=19):
+            self.sample()
+            self.assertEqual([r["native_id"] for r in self.rows("native-receipts.jsonl")], [102])
+            registry = self.state / "procurement-scope" / "owned.json"
+            registry.parent.mkdir()
+            registry.touch(mode=0o600)
+            registry.write_text(
+                json.dumps(
+                    dict(version=1, model=self.model, group_id=9, channel_id=19, accounts=[self.member])
+                )
+            )
+            # The first poll has passed these timestamps. Adding the legacy proof must backfill automatically.
+            self.now += timedelta(minutes=20)
+            for _ in range(2):
+                self.sample()
+                rows = self.rows("enriched.jsonl")
+                self.assertEqual(len(rows), 2)
+                (recovered,) = [r for r in rows if r["source"] == "legacy_edge"]
+                self.assertEqual(
+                    (recovered["request_id"], recovered["ttft_ms"], recovered["outcome"]),
+                    (digest("req-a"), 77, "success"),
+                )
+                self.assertEqual(recovered["billing_join"]["cost_usd"], "0.00025")
+                receipts = self.rows("native-receipts.jsonl")
+                self.assertEqual({r["native_id"] for r in receipts}, {101, 102})
+                self.assertTrue(all(r["status"] == "verified" and r["model"] == self.model for r in receipts))
+
     def test_broker_multiple_registries_hide_cross_group_and_credentials(self):
         from fastapi.testclient import TestClient
         from unittest.mock import Mock
@@ -482,7 +572,7 @@ class ModelSampling(unittest.TestCase):
             channel_id=20,
             accounts=[dict(self.member, model="second-model", account_id=32, token_id=72)],
         )
-        self.scope, first = other, self.scope
+        self.scope = other
         self.write_scope()
         mock = Mock(
             return_value=httpx.Response(

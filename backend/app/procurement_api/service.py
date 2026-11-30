@@ -204,7 +204,7 @@ _PUBLICATION_REASONS = frozenset((
     "worker_not_configured", "native_unavailable", "provider_unavailable", "ownership_conflict",
     "legacy_writer", "plan_unavailable", "stale_plan", "price_changed", "binding_unverified",
     "native_member_unavailable", "superseded", "closed_inflight_possible", "publisher_busy",
-    "publication_timeout", "native_readback_unverified",
+    "publication_timeout", "native_readback_unverified", "incompatible_gateway",
 ))
 
 

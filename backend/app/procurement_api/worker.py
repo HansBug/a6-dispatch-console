@@ -111,11 +111,18 @@ def run_one(sessions, *, calculate=None, publish=None, plan_timeout=120, publica
             reason = "native_unavailable" if publication else "planning_failed"
         LOG.warning("Task failed for model %s (%s).", job.model, reason)
         result = {"status": "error", "reason": reason, "evidence": {}}
+    event = None
     with sessions.begin() as db:
         if publication:
-            complete_publication(db, job, result)
-        else:
-            complete_plan(db, job, result)
+            if complete_publication(db, job, result):
+                saved = db.get(Exposure, job.model)
+                event = ("publication", job.model, saved.applied_plan_id, saved.status)
+        elif complete_plan(db, job, result):
+            saved = db.get(ProcurementState, job.model)
+            event = ("planning", job.model, saved.latest_id, saved.status)
+    if event is not None:
+        # Log the committed record. Its ID resolves to the full allocation and evidence in the workspace.
+        LOG.info("%s model=%s plan_id=%s status=%s", *event)
     return True
 
 
